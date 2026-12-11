@@ -125,11 +125,12 @@ class Sender:
     async def _download(self, m, folder: str):
         n = transfer.workers("DOWNLOAD_WORKERS")
         doc = getattr(m, "document", None)
-        if n > 1 and (getattr(doc, "size", 0) or 0) > transfer.BIG:
+        if (getattr(doc, "size", 0) or 0) > transfer.BIG:
             info = getattr(m, "file", None)
             name = os.path.basename(getattr(info, "name", None) or "") or f"{m.id}{getattr(info, 'ext', None) or ''}"
             return await transfer.download(self.client, doc, os.path.join(folder, name), n,
-                                           _progress(f"download {m.id}"))
+                                           _progress(f"download {m.id}"),
+                                           partial_dir=os.path.join(self.media_dir, "partial"))
         return await self.client.download_media(
             m, file=folder + os.sep, progress_callback=_progress(f"download {m.id}"))
 

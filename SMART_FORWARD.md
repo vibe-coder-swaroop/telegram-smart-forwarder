@@ -89,3 +89,7 @@ With `send_mode: "reupload"`, backfill downloads upcoming items while the curren
 ## Queue mode
 
 `python run.py --queue` scans the source first, logs a numbered queue (per topic), then downloads and re-uploads each file in source order. It stops at the first failure so the order is kept; run it again to resume. Text-only posts are not queued and live mode is off. Add `--dry-run` to only list the queue. Set `mirror_topics: true` to keep forum topics.
+
+## Resume
+
+Run the same command again after a stop or crash. Files already posted are skipped, and a partly downloaded file over 10 MB continues from `media/partial/`. Uploads restart from the beginning. Delete `media/partial/` to discard partial files.
