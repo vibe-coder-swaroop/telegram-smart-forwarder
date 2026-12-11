@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from source.smartforward import config as cfgmod
 from source.smartforward.engine import RouteRunner, Unit, run_all
 from source.smartforward.sender import Sender
@@ -71,11 +73,22 @@ def test_caption_manipulation_and_followup(tmp_path):
     assert c.calls[1][0] == "text" and c.calls[1][3] == 11  # overflow text goes to the same topic
 
 
-def test_restricted_chat_falls_back_to_reupload(tmp_path):
-    c = FakeClient([FakeMsg(1, "a", "video"), FakeMsg(2, "b", "document")], restricted_error=True)
+def test_failed_reference_copy_falls_back_to_reupload(tmp_path):
+    c = FakeClient([FakeMsg(1, "a", "video"), FakeMsg(2, "b", "document")], ref_error=True)
     run(make(RULES), c, tmp_path)
     assert [x[0] for x in c.calls] == ["file_upload", "file_upload"]
     assert not any((tmp_path / "media").glob("*/*"))  # temp files cleaned up
+
+
+def test_protected_content_is_never_copied(tmp_path):
+    with pytest.raises(RuntimeError):
+        run(make(RULES), FakeClient([FakeMsg(1, "a", "video")], protected=True), tmp_path)
+
+    for name, client in (("flag", FakeClient([FakeMsg(1, "a", "video", noforwards=True)])),
+                         ("error", FakeClient([FakeMsg(1, "a", "video")], restricted_error=True))):
+        (tmp_path / name).mkdir()
+        run(make(RULES, max_retries=0), client, tmp_path / name)
+        assert client.calls == []
 
 
 def test_source_topic_filter(tmp_path):

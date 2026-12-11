@@ -5,6 +5,7 @@ from telethon.tl.types import Message, User, Chat, Channel
 from telethon.errors import ChatAdminRequiredError
 from source.utils.Constants import MEDIA_FOLDER_PATH
 from source.utils.Console import Terminal
+from source.smartforward.tele_utils import is_protected
 from typing import Optional, Union
 
 class MessageService:
@@ -95,5 +96,8 @@ class MessageService:
         Returns:
             str: Path to downloaded media file, or None if download failed
         """
+        if is_protected(message, await message.get_chat()):
+            self.console.print(f"[yellow]Message {message.id} is protected content; not downloaded.[/yellow]")
+            return None
         os.makedirs(MEDIA_FOLDER_PATH, exist_ok=True)
         return await self.client.download_media(message, file=MEDIA_FOLDER_PATH) 

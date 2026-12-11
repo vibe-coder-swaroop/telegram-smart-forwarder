@@ -45,17 +45,18 @@ class Sent:
 
 
 class FakeClient:
-    def __init__(self, messages, restricted_error=False, fail_all=False):
+    def __init__(self, messages, restricted_error=False, fail_all=False, protected=False, ref_error=False):
         self.messages = {m.id: m for m in messages}
         self.calls = []
         self.restricted_error = restricted_error
         self.fail_all = fail_all
+        self.protected, self.ref_error = protected, ref_error
 
     async def get_dialogs(self):
         return []
 
     async def get_entity(self, ref):
-        return Entity(ref, noforwards=False)
+        return Entity(ref, noforwards=self.protected)
 
     async def iter_messages(self, entity, reverse=True, min_id=0, reply_to=None, limit=None, offset_date=None):
         for mid in sorted(self.messages):
@@ -81,11 +82,13 @@ class FakeClient:
         by_ref = not isinstance(file, (str, list)) or (isinstance(file, list) and file and not isinstance(file[0], str))
         if by_ref and self.restricted_error:
             raise RuntimeError("CHAT_FORWARDS_RESTRICTED")
+        if by_ref and self.ref_error:
+            raise RuntimeError("FILE_REFERENCE_EXPIRED")
         self.calls.append(("file_ref" if by_ref else "file_upload", dest, caption, reply_to,
                            len(file) if isinstance(file, list) else 1))
         return [Sent() for _ in file] if isinstance(file, list) else Sent()
 
-    async def download_media(self, msg, file=None, thumb=None):
+    async def download_media(self, msg, file=None, thumb=None, progress_callback=None):
         if thumb is not None:
             return None
         os.makedirs(file, exist_ok=True)

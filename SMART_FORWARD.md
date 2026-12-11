@@ -10,7 +10,8 @@ you have joined (private channels and groups included) into forum topics of your
 - Backfill + live: replays history first (resumable via checkpoints), then switches to live with no gap.
 - Skip duplicates: by source message and by file identity (SQLite file resources/smartforward.db).
 - No "Forwarded from" tag: everything is sent as a new message (copy by reference, or download + re-upload).
-- Restricted-content chats: detects blocked copying and falls back to download + upload; temp files are cleaned.
+- Protected content ("Restrict saving content"): never copied or downloaded.
+- If copying by reference fails for another reason, falls back to download + upload; temp files are cleaned.
 - Caption editing: strip links/@usernames/#hashtags, find/replace (regex), drop lines, prepend/append,
   templates ({source} {date} {filename} {rule} {msg_id}), default caption, long-caption overflow handling.
 - Reliability: FloodWait auto-sleep, retries with backoff, failed items recorded and re-runnable,

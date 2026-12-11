@@ -46,16 +46,29 @@ def _as_list(x):
     return list(x) if isinstance(x, (list, tuple)) else [x]
 
 
+def _progress(label: str):
+    """Log transfer progress about every 10%."""
+    last = [-1]
+
+    def callback(done, total):
+        if total:
+            step = int(done * 10 / total)
+            if step != last[0]:
+                last[0] = step
+                log.info("%s: %d%%", label, step * 10)
+
+    return callback
+
+
 def _looks_restricted(e: Exception) -> bool:
     s = f"{type(e).__name__} {e}".lower()
-    return any(w in s for w in ("forwards_restricted", "forwardsrestricted", "noforwards", "protected", "restricted"))
+    return any(w in s for w in ("forwards_restricted", "forwardsrestricted", "noforwards"))
 
 
 class Sender:
     def __init__(self, client, media_dir: str = "media"):
         self.client = client
         self.media_dir = media_dir
-        self._no_fast = set()  # source chat ids where copy-by-reference is not allowed
 
     async def send_text(self, dest, text: str, reply_to: Optional[int], retries: int) -> List:
         res = await with_retry(lambda: self.client.send_message(dest, text, reply_to=reply_to), retries, "send text")
@@ -64,7 +77,9 @@ class Sender:
     async def send_media(self, msgs: list, dest, captions: List[str], reply_to: Optional[int],
                          mode: str, retries: int, src_key, restricted: bool) -> List:
         """Send one media message or an album, returning the sent messages in order."""
-        use_fast = mode == "auto" and not restricted and src_key not in self._no_fast
+        if restricted:
+            raise RuntimeError("Source content is protected; not copying.")
+        use_fast = mode == "auto"
         if use_fast:
             try:
                 media = [m.media for m in msgs]
@@ -78,10 +93,8 @@ class Sender:
                 raise
             except Exception as e:
                 if _looks_restricted(e):
-                    self._no_fast.add(src_key)
-                    log.info("Source %s blocks copying by reference; using download+upload from now on.", src_key)
-                else:
-                    log.info("Copy by reference failed (%s: %s); falling back to download+upload.", type(e).__name__, e)
+                    raise  # protected content: never work around it
+                log.info("Copy by reference failed (%s: %s); falling back to download+upload.", type(e).__name__, e)
         return await self._reupload(msgs, dest, captions, reply_to, retries)
 
     async def _reupload(self, msgs: list, dest, captions: List[str], reply_to, retries: int) -> List:
@@ -90,19 +103,23 @@ class Sender:
         try:
             paths = []
             for m in msgs:
-                p = await with_retry(lambda m=m: self.client.download_media(m, file=work + os.sep),
+                p = await with_retry(lambda m=m: self.client.download_media(
+                    m, file=work + os.sep, progress_callback=_progress(f"download {m.id}")),
                                      retries, f"download msg {m.id}")
                 if not p:
                     raise RuntimeError(f"download of message {m.id} returned nothing")
                 paths.append(p)
 
             if len(msgs) > 1:
-                res = await with_retry(lambda: self.client.send_file(dest, paths, caption=captions, reply_to=reply_to),
+                res = await with_retry(lambda: self.client.send_file(
+                    dest, paths, caption=captions, reply_to=reply_to, supports_streaming=True,
+                    progress_callback=_progress("upload album")),
                                        retries, "upload album")
                 return _as_list(res)
 
             m, path, caption = msgs[0], paths[0], captions[0]
-            kwargs = {"caption": caption, "reply_to": reply_to}
+            kwargs = {"caption": caption, "reply_to": reply_to,
+                      "progress_callback": _progress(f"upload {m.id}")}
             doc = getattr(m, "document", None)
             if getattr(m, "voice", None):
                 kwargs["voice_note"] = True
