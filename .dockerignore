@@ -1,0 +1,17 @@
+.git
+.github
+.env
+data/
+resources/
+sessions/
+media/
+tests/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.session
+*.db
+*.log
+*.md
+Dockerfile
+docker-compose.yml

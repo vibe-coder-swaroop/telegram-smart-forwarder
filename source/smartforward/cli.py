@@ -49,10 +49,17 @@ async def list_topics(client, chat):
 
 
 def _pick_credentials(phone):
+    """Env vars (TG_API_ID, TG_API_HASH, TG_PHONE) win; otherwise resources/credentials.json."""
+    env_id, env_hash = os.getenv("TG_API_ID"), os.getenv("TG_API_HASH")
+    env_phone = phone or os.getenv("TG_PHONE")
+    if env_id and env_hash and env_phone:
+        from types import SimpleNamespace
+        return SimpleNamespace(api_id=env_id, api_hash=env_hash, phone_number=env_phone)
     from source.model.Credentials import Credentials
     creds = Credentials.get_all()
     if not creds:
-        sys.exit("No account found in resources/credentials.json. Run `python main.py` once and add credentials.")
+        sys.exit("No account found. Set TG_API_ID, TG_API_HASH and TG_PHONE (e.g. in .env), "
+                 "or run `python main.py` once and add credentials.")
     if phone:
         for c in creds:
             if c.phone_number == phone:
@@ -104,9 +111,18 @@ async def _amain(args):
             pass
     cred = _pick_credentials(phone)
     client = TelegramClient(SESSION_PREFIX_PATH + cred.phone_number, int(cred.api_id), cred.api_hash)
-    await client.start(phone=cred.phone_number)
+    await client.connect()
+    if not await client.is_user_authorized():
+        if not sys.stdin.isatty():
+            await client.disconnect()
+            sys.exit("Not logged in and no terminal available for the login code.\n"
+                     "Run once interactively:  docker compose run --rm forwarder login   (or: python run.py --login)")
+        await client.start(phone=cred.phone_number)  # asks for the code (and 2FA password)
     try:
-        if args.list_chats:
+        if args.login:
+            me = await client.get_me()
+            print(f"Logged in as {me.first_name or ''} (@{me.username or '-'}). Session saved in {SESSION_FOLDER_PATH}/")
+        elif args.list_chats:
             await list_chats(client)
         elif args.list_topics:
             await list_topics(client, args.list_topics)
@@ -123,11 +139,14 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true", help="log what would be sent; send and record nothing")
     p.add_argument("--retry-failed", action="store_true", help="re-process items that failed earlier, then exit")
     p.add_argument("--phone", help="which saved account to use (default: first / 'account' in rules.json)")
+    p.add_argument("--login", action="store_true", help="log in interactively, save the session and exit")
     p.add_argument("--list-chats", action="store_true", help="print chat ids and exit")
     p.add_argument("--list-topics", metavar="CHAT", help="print forum topic ids of a group and exit")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
     setup_logging(args.verbose)
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))  # docker stop => clean exit
     try:
         asyncio.run(_amain(args))
     except cfgmod.ConfigError as e:

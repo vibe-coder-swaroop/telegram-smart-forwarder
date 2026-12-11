@@ -19,9 +19,14 @@ __pycache__/
 Thumbs.db
 /resources/
 
-# Smart Forward runtime data (credentials, sessions, state)
+# Docker
+.env
+data/
+
+resources/
 sessions/
 media/
+*.session
 *.db
 *.log
 .pytest_cache/

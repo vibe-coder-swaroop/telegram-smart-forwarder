@@ -40,6 +40,34 @@ keywords_all, exclude_keywords, regex, extensions, min_size_mb, max_size_mb.
 Caption ops: replace, strip_links, strip_usernames, strip_hashtags, remove_lines_containing, clear, prepend,
 append, template, set_if_empty. A rule's caption.ops replaces the route's ops, or adds to them with "extend": true.
 
+## Docker
+
+Run it as a long-lived container (backfill, then live) with all state in `./data`.
+
+    cp .env.example .env              # fill TG_API_ID, TG_API_HASH, TG_PHONE (and PUID/PGID if your uid is not 1000)
+    mkdir -p data                     # so the folder belongs to you, not root
+    docker compose build
+    docker compose run --rm forwarder login          # one time: enter the Telegram code (and 2FA password)
+    docker compose run --rm forwarder chats          # list chat ids
+    docker compose run --rm forwarder topics -100222 # list topic ids of your destination group
+    docker compose run --rm forwarder init           # creates data/resources/rules.json from the example
+    nano data/resources/rules.json                   # set your ids, topics and rules
+    docker compose run --rm forwarder run --dry-run --mode backfill   # preview, sends nothing
+    docker compose up -d                             # backfill, then live, restarts automatically
+    docker compose logs -f
+
+Useful variations:
+
+- Live only: change `command` in `docker-compose.yml` to `["run", "--mode", "live"]`.
+- Retry failed items: `docker compose run --rm forwarder run --retry-failed`.
+- Classic interactive menu: `docker compose run --rm forwarder menu`.
+- Stop: `docker compose stop` (it waits for the current upload; progress is checkpointed, so restarts resume).
+
+What lives in `./data`: `resources/rules.json`, `resources/smartforward.db` (dedup + checkpoints),
+`resources/smartforward.log`, `sessions/` (your Telegram login - treat it like a password), `media/` (temp files).
+Never commit `data/` or `.env` (both are git-ignored). Back up `data/` to keep dedup history and the login.
+Do not run two containers with the same session at once.
+
 ## Notes
 
 - Your account must be allowed to post in the destination group/topic.

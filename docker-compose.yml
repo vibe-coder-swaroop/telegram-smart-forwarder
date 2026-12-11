@@ -1,0 +1,21 @@
+services:
+  forwarder:
+    build: .
+    image: telegram-smart-forwarder
+    container_name: telegram-smart-forwarder
+    init: true                       # clean signal handling and zombie reaping
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
+    stop_grace_period: 30s           # let the current upload finish on `docker compose stop`
+    environment:
+      TG_API_ID: ${TG_API_ID:-}
+      TG_API_HASH: ${TG_API_HASH:-}
+      TG_PHONE: ${TG_PHONE:-}
+    volumes:
+      - ./data:/app/data             # rules.json, sessions, database, logs
+    command: ["run"]                 # backfill, then live. Override: ["run", "--mode", "live"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
