@@ -74,3 +74,7 @@ Do not run two containers with the same session at once.
 - Your account must be allowed to post in the destination group/topic.
 - Respect content owners' rules and copyright; heavy automation of a user account can trigger Telegram limits.
 - Polls, locations and contacts are skipped (logged). Run the tests with: python -m pytest tests
+
+## Parallel transfers
+
+Files over 10 MB are downloaded and uploaded in parallel chunks (album items upload normally). Set `TRANSFER_WORKERS` (1-8, default 4; 1 turns it off). Higher values can trigger FloodWait.

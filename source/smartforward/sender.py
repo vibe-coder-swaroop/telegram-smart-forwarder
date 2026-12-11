@@ -15,6 +15,8 @@ except Exception:  # pragma: no cover
     class SlowModeWaitError(Exception):
         seconds = 30
 
+from source.smartforward import transfer
+
 log = logging.getLogger("smartforward")
 
 
@@ -97,18 +99,33 @@ class Sender:
                 log.info("Copy by reference failed (%s: %s); falling back to download+upload.", type(e).__name__, e)
         return await self._reupload(msgs, dest, captions, reply_to, retries)
 
+    async def _download(self, m, folder: str):
+        n = transfer.workers()
+        doc = getattr(m, "document", None)
+        if n > 1 and (getattr(doc, "size", 0) or 0) > transfer.BIG:
+            info = getattr(m, "file", None)
+            name = os.path.basename(getattr(info, "name", None) or "") or f"{m.id}{getattr(info, 'ext', None) or ''}"
+            return await transfer.download(self.client, doc, os.path.join(folder, name), n,
+                                           _progress(f"download {m.id}"))
+        return await self.client.download_media(
+            m, file=folder + os.sep, progress_callback=_progress(f"download {m.id}"))
+
     async def _reupload(self, msgs: list, dest, captions: List[str], reply_to, retries: int) -> List:
         work = os.path.join(self.media_dir, uuid.uuid4().hex)
         os.makedirs(work, exist_ok=True)
         try:
-            paths = []
-            for m in msgs:
-                p = await with_retry(lambda m=m: self.client.download_media(
-                    m, file=work + os.sep, progress_callback=_progress(f"download {m.id}")),
-                                     retries, f"download msg {m.id}")
-                if not p:
-                    raise RuntimeError(f"download of message {m.id} returned nothing")
-                paths.append(p)
+            limit = asyncio.Semaphore(3)  # album items downloaded at once
+
+            async def fetch(i, m):
+                async with limit:
+                    folder = os.path.join(work, str(i))  # separate folders: names may repeat
+                    os.makedirs(folder, exist_ok=True)
+                    p = await with_retry(lambda: self._download(m, folder), retries, f"download msg {m.id}")
+                    if not p:
+                        raise RuntimeError(f"download of message {m.id} returned nothing")
+                    return p
+
+            paths = await transfer._gather(fetch(i, m) for i, m in enumerate(msgs))
 
             if len(msgs) > 1:
                 res = await with_retry(lambda: self.client.send_file(
@@ -137,7 +154,15 @@ class Sender:
                         pass
             elif doc is not None and not getattr(m, "sticker", None):
                 kwargs["force_document"] = True
-            res = await with_retry(lambda: self.client.send_file(dest, path, **kwargs), retries, "upload")
+            n = transfer.workers()
+            if n > 1 and os.path.isfile(path) and os.path.getsize(path) > transfer.BIG:
+                if doc is not None:  # a pre-uploaded handle needs the original metadata
+                    kwargs["attributes"] = list(getattr(doc, "attributes", []) or [])
+                handle = await with_retry(lambda: transfer.upload(
+                    self.client, path, n, _progress(f"upload {m.id}")), retries, "upload parts")
+            else:
+                handle = path
+            res = await with_retry(lambda: self.client.send_file(dest, handle, **kwargs), retries, "send")
             return _as_list(res)
         finally:
             shutil.rmtree(work, ignore_errors=True)
