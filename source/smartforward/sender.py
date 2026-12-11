@@ -1,0 +1,126 @@
+"""Sending: copy messages as brand-new messages (no 'Forwarded from' tag)."""
+import asyncio
+import logging
+import os
+import shutil
+import uuid
+from typing import List, Optional
+
+try:  # telethon is a hard requirement of the project, but keep import errors readable
+    from telethon.errors import FloodWaitError, SlowModeWaitError
+except Exception:  # pragma: no cover
+    class FloodWaitError(Exception):
+        seconds = 30
+
+    class SlowModeWaitError(Exception):
+        seconds = 30
+
+log = logging.getLogger("smartforward")
+
+
+async def with_retry(factory, retries: int, what: str):
+    """Run an async call. FloodWait => sleep as told. Other errors => exponential backoff."""
+    attempt, floods = 0, 0
+    while True:
+        try:
+            return await factory()
+        except (FloodWaitError, SlowModeWaitError) as e:
+            floods += 1
+            if floods > 20:
+                raise
+            wait = int(getattr(e, "seconds", 30)) + 1
+            log.warning("FloodWait during %s: sleeping %ss", what, wait)
+            await asyncio.sleep(wait)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            attempt += 1
+            if attempt > retries:
+                raise
+            delay = min(2 ** attempt, 30)
+            log.warning("%s failed (%s: %s); retry %d/%d in %ss", what, type(e).__name__, e, attempt, retries, delay)
+            await asyncio.sleep(delay)
+
+
+def _as_list(x):
+    return list(x) if isinstance(x, (list, tuple)) else [x]
+
+
+def _looks_restricted(e: Exception) -> bool:
+    s = f"{type(e).__name__} {e}".lower()
+    return any(w in s for w in ("forwards_restricted", "forwardsrestricted", "noforwards", "protected", "restricted"))
+
+
+class Sender:
+    def __init__(self, client, media_dir: str = "media"):
+        self.client = client
+        self.media_dir = media_dir
+        self._no_fast = set()  # source chat ids where copy-by-reference is not allowed
+
+    async def send_text(self, dest, text: str, reply_to: Optional[int], retries: int) -> List:
+        res = await with_retry(lambda: self.client.send_message(dest, text, reply_to=reply_to), retries, "send text")
+        return _as_list(res)
+
+    async def send_media(self, msgs: list, dest, captions: List[str], reply_to: Optional[int],
+                         mode: str, retries: int, src_key, restricted: bool) -> List:
+        """Send one media message or an album, returning the sent messages in order."""
+        use_fast = mode == "auto" and not restricted and src_key not in self._no_fast
+        if use_fast:
+            try:
+                media = [m.media for m in msgs]
+                caption = captions if len(msgs) > 1 else captions[0]
+                res = await with_retry(
+                    lambda: self.client.send_file(dest, media if len(msgs) > 1 else media[0],
+                                                  caption=caption, reply_to=reply_to),
+                    1, "copy by reference")
+                return _as_list(res)
+            except (FloodWaitError, SlowModeWaitError):
+                raise
+            except Exception as e:
+                if _looks_restricted(e):
+                    self._no_fast.add(src_key)
+                    log.info("Source %s blocks copying by reference; using download+upload from now on.", src_key)
+                else:
+                    log.info("Copy by reference failed (%s: %s); falling back to download+upload.", type(e).__name__, e)
+        return await self._reupload(msgs, dest, captions, reply_to, retries)
+
+    async def _reupload(self, msgs: list, dest, captions: List[str], reply_to, retries: int) -> List:
+        work = os.path.join(self.media_dir, uuid.uuid4().hex)
+        os.makedirs(work, exist_ok=True)
+        try:
+            paths = []
+            for m in msgs:
+                p = await with_retry(lambda m=m: self.client.download_media(m, file=work + os.sep),
+                                     retries, f"download msg {m.id}")
+                if not p:
+                    raise RuntimeError(f"download of message {m.id} returned nothing")
+                paths.append(p)
+
+            if len(msgs) > 1:
+                res = await with_retry(lambda: self.client.send_file(dest, paths, caption=captions, reply_to=reply_to),
+                                       retries, "upload album")
+                return _as_list(res)
+
+            m, path, caption = msgs[0], paths[0], captions[0]
+            kwargs = {"caption": caption, "reply_to": reply_to}
+            doc = getattr(m, "document", None)
+            if getattr(m, "voice", None):
+                kwargs["voice_note"] = True
+            elif getattr(m, "video_note", None):
+                kwargs["video_note"] = True
+            elif doc is not None and (getattr(m, "video", None) or getattr(m, "gif", None) or getattr(m, "audio", None)):
+                kwargs["attributes"] = list(getattr(doc, "attributes", []) or [])
+                if getattr(m, "video", None):
+                    kwargs["supports_streaming"] = True
+                    try:
+                        thumb = await self.client.download_media(m, file=os.path.join(work, "thumb"), thumb=-1)
+                        if thumb:
+                            kwargs["thumb"] = thumb
+                    except Exception:
+                        pass
+            elif doc is not None and not getattr(m, "sticker", None):
+                kwargs["force_document"] = True
+            res = await with_retry(lambda: self.client.send_file(dest, path, **kwargs), retries, "upload")
+            return _as_list(res)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)

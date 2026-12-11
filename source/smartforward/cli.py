@@ -1,0 +1,136 @@
+"""Headless entry point:  python run.py --help"""
+import argparse
+import asyncio
+import logging
+import logging.handlers
+import os
+import sys
+
+from source.smartforward import config as cfgmod
+from source.smartforward.engine import run_all
+from source.smartforward.store import Store
+
+DEFAULT_CONFIG = "resources/rules.json"
+DEFAULT_DB = "resources/smartforward.db"
+
+
+def setup_logging(verbose: bool = False):
+    os.makedirs("resources", exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%H:%M:%S")
+    root = logging.getLogger("smartforward")
+    root.setLevel(logging.DEBUG if verbose else logging.INFO)
+    root.handlers.clear()
+    sh = logging.StreamHandler()
+    sh.setFormatter(fmt)
+    fh = logging.handlers.RotatingFileHandler("resources/smartforward.log", maxBytes=2_000_000, backupCount=3,
+                                              encoding="utf-8")
+    fh.setFormatter(fmt)
+    root.addHandler(sh)
+    root.addHandler(fh)
+
+
+async def list_chats(client):
+    async for d in client.iter_dialogs():
+        e = d.entity
+        kind = "forum" if getattr(e, "forum", False) else ("channel" if d.is_channel and not d.is_group
+                                                           else "group" if d.is_group else "user")
+        print(f"{d.id:>16}  {kind:<8} {d.name}")
+
+
+async def list_topics(client, chat):
+    from telethon.tl.functions.messages import GetForumTopicsRequest
+    await client.get_dialogs()
+    entity = await client.get_entity(int(chat) if str(chat).lstrip("-").isdigit() else chat)
+    res = await client(GetForumTopicsRequest(peer=entity, offset_date=None, offset_id=0, offset_topic=0,
+                                             limit=100, q=None))
+    print(f"Topics in {getattr(entity, 'title', chat)}:")
+    for t in res.topics:
+        print(f"{t.id:>8}  {getattr(t, 'title', '')}")
+
+
+def _pick_credentials(phone):
+    from source.model.Credentials import Credentials
+    creds = Credentials.get_all()
+    if not creds:
+        sys.exit("No account found in resources/credentials.json. Run `python main.py` once and add credentials.")
+    if phone:
+        for c in creds:
+            if c.phone_number == phone:
+                return c
+        sys.exit(f"Account {phone} not found in resources/credentials.json")
+    return creds[0]
+
+
+async def run_with_client(client, config_path=DEFAULT_CONFIG, mode="both", dry_run=False, retry_failed=False):
+    app = cfgmod.load(config_path)
+    store = Store(DEFAULT_DB)
+    try:
+        runners = await run_all(client, app, store, mode=mode, dry_run=dry_run, retry_failed=retry_failed)
+        for r in runners:
+            logging.getLogger("smartforward").info("[%s] summary: %s", r.cfg.name, r.stats)
+    finally:
+        store.close()
+
+
+async def run_interactive(client):
+    """Used from the classic menu (option 8)."""
+    from InquirerPy import inquirer
+    setup_logging()
+    choice = await inquirer.select(message="Smart Forward mode:", choices=[
+        {"name": "Backfill old history, then keep running live", "value": ("both", False)},
+        {"name": "Backfill only", "value": ("backfill", False)},
+        {"name": "Live only", "value": ("live", False)},
+        {"name": "Dry run (backfill, send nothing)", "value": ("backfill", True)},
+        {"name": "Retry failed items", "value": ("both", "retry")},
+    ]).execute_async()
+    mode, flag = choice
+    try:
+        await run_with_client(client, mode=mode, dry_run=(flag is True), retry_failed=(flag == "retry"))
+    except cfgmod.ConfigError as e:
+        print(f"Config error: {e}")
+
+
+async def _amain(args):
+    from telethon import TelegramClient
+    from source.utils.Constants import SESSION_PREFIX_PATH, SESSION_FOLDER_PATH, MEDIA_FOLDER_PATH, RESOURCE_FILE_PATH
+    for d in (SESSION_FOLDER_PATH, MEDIA_FOLDER_PATH, RESOURCE_FILE_PATH):
+        os.makedirs(d, exist_ok=True)
+
+    phone = args.phone
+    if not phone and os.path.exists(args.config):
+        try:
+            phone = cfgmod.load(args.config).account
+        except cfgmod.ConfigError:
+            pass
+    cred = _pick_credentials(phone)
+    client = TelegramClient(SESSION_PREFIX_PATH + cred.phone_number, int(cred.api_id), cred.api_hash)
+    await client.start(phone=cred.phone_number)
+    try:
+        if args.list_chats:
+            await list_chats(client)
+        elif args.list_topics:
+            await list_topics(client, args.list_topics)
+        else:
+            await run_with_client(client, args.config, args.mode, args.dry_run, args.retry_failed)
+    finally:
+        await client.disconnect()
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Rules-based Telegram forwarder (topics, backfill, live, dedup).")
+    p.add_argument("--config", default=DEFAULT_CONFIG, help="rules file (default: resources/rules.json)")
+    p.add_argument("--mode", choices=["both", "backfill", "live"], default="both")
+    p.add_argument("--dry-run", action="store_true", help="log what would be sent; send and record nothing")
+    p.add_argument("--retry-failed", action="store_true", help="re-process items that failed earlier, then exit")
+    p.add_argument("--phone", help="which saved account to use (default: first / 'account' in rules.json)")
+    p.add_argument("--list-chats", action="store_true", help="print chat ids and exit")
+    p.add_argument("--list-topics", metavar="CHAT", help="print forum topic ids of a group and exit")
+    p.add_argument("-v", "--verbose", action="store_true")
+    args = p.parse_args(argv)
+    setup_logging(args.verbose)
+    try:
+        asyncio.run(_amain(args))
+    except cfgmod.ConfigError as e:
+        sys.exit(f"Config error: {e}")
+    except KeyboardInterrupt:
+        print("\nStopped.")

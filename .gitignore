@@ -1,0 +1,27 @@
+# Session files
+*.session*
+
+# Credentials
+source/resources/
+config.ini
+config.py
+
+# Cache files
+__pycache__/
+*.pyc
+
+# IDE-specific files
+.vscode/
+.idea/
+
+# System-specific files
+.DS_Store
+Thumbs.db
+/resources/
+
+# Smart Forward runtime data (credentials, sessions, state)
+sessions/
+media/
+*.db
+*.log
+.pytest_cache/

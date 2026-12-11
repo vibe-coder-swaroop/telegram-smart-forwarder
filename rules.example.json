@@ -1,0 +1,43 @@
+{
+  "account": null,
+  "delay_seconds": 1.5,
+  "send_mode": "auto",
+  "skip_duplicates": true,
+  "dedupe_by_file": true,
+  "backfill": { "enabled": true, "since": null, "limit": null },
+  "live": true,
+  "caption": {
+    "max_length": 1024,
+    "overflow": "followup",
+    "ops": [
+      { "op": "strip_links" },
+      { "op": "strip_usernames" },
+      { "op": "replace", "find": "Join us", "with": "", "ignore_case": true }
+    ]
+  },
+  "routes": [
+    {
+      "name": "Course channel -> My group",
+      "source": -1001111111111,
+      "destination": -1002222222222,
+      "rules": [
+        { "name": "lecture videos", "match": { "media": ["video"], "keywords": ["lecture", "lesson"] }, "topic": 11,
+          "caption": { "extend": true, "ops": [ { "op": "append", "text": "\n\n📚 {source} · {date}" } ] } },
+        { "name": "other videos", "match": { "media": ["video", "video_note", "gif"] }, "topic": 12 },
+        { "name": "pdf / docs", "match": { "media": ["document"], "extensions": [".pdf", ".docx", ".pptx"] }, "topic": 13 },
+        { "name": "photos", "match": { "media": ["photo"] }, "topic": 14 },
+        { "name": "everything else (incl. text)", "match": {}, "topic": 15 }
+      ]
+    },
+    {
+      "name": "Private forum group, topic 7 only -> My group",
+      "source": -1003333333333,
+      "source_topic": 7,
+      "destination": -1002222222222,
+      "rules": [
+        { "name": "all media", "match": { "media": ["any_media"] }, "topic": 16,
+          "caption": { "ops": [ { "op": "clear" }, { "op": "set_if_empty", "text": "{filename}" } ] } }
+      ]
+    }
+  ]
+}
