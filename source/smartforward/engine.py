@@ -19,6 +19,7 @@ from source.smartforward.config import AppConfig, RouteCfg, RuleCfg
 from source.smartforward.matcher import combine, matches
 from source.smartforward.sender import Sender
 from source.smartforward.store import Store
+from source.smartforward import transfer
 from source.smartforward.tele_utils import (
     FILE_TYPES,
     describe,
@@ -361,6 +362,15 @@ class RouteRunner:
             start,
         )
 
+        await self._pipeline(self._backfill_units(kwargs))
+
+        log.info(
+            "[%s] Backfill finished: %s",
+            self.cfg.name,
+            self.stats,
+        )
+
+    async def _backfill_units(self, kwargs):
         group = []
         gid = None
 
@@ -380,14 +390,14 @@ class RouteRunner:
                 or len(group) >= 10
             ):
 
-                await self._process(Unit(group))
+                yield Unit(group)
 
                 group = []
                 gid = None
 
             if current_gid is None:
 
-                await self._process(Unit([m]))
+                yield Unit([m])
 
             else:
 
@@ -395,13 +405,64 @@ class RouteRunner:
                 gid = current_gid
 
         if group:
-            await self._process(Unit(group))
+            yield Unit(group)
 
-        log.info(
-            "[%s] Backfill finished: %s",
-            self.cfg.name,
-            self.stats,
-        )
+    def _to_prefetch(self, unit: Unit) -> list:
+        """Messages that will need a download, so skipped items are not fetched."""
+        cfg = self.cfg
+        if self.dry_run or cfg.send_mode != "reupload":
+            return []
+        pairs = [(m, describe(m)) for m in unit.msgs if self._eligible(m)]
+        pairs = [(m, i) for m, i in pairs if i.media_types]
+        if not pairs or self._select_rule([i for _, i in pairs]) is None:
+            return []
+        return [
+            m for m, i in pairs
+            if i.media_types - {"text"} and "unsupported" not in i.media_types
+            and not (cfg.skip_duplicates and self.store.was_sent(self.src_id, m.id, self.dest_id))
+            and not (cfg.dedupe_by_file and i.uid and cfg.dedupe_scope != "topic"
+                     and self.store.file_sent(self.dest_id, None, i.uid))
+        ]
+
+    async def _pipeline(self, units):
+        """Download ahead in one task while this one uploads in the original order."""
+        size = transfer.queue_size()
+        if size == 0:
+            async for unit in units:
+                await self._process(unit)
+            return
+
+        queue = asyncio.Queue()
+        slots = asyncio.Semaphore(size + 1)  # waiting items plus the one uploading
+
+        async def downloader():
+            try:
+                async for unit in units:
+                    await slots.acquire()
+                    msgs = self._to_prefetch(unit)
+                    work = await self.sender.prefetch(msgs, self.cfg.max_retries) if msgs else None
+                    queue.put_nowait((unit, msgs, work))
+            finally:
+                queue.put_nowait(None)
+
+        task = asyncio.create_task(downloader())
+        try:
+            while (item := await queue.get()) is not None:
+                unit, msgs, work = item
+                try:
+                    await self._process(unit)
+                finally:
+                    if work:
+                        self.sender.discard(msgs, work)
+                    slots.release()
+            await task  # surface errors from reading the source
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            while not queue.empty():
+                item = queue.get_nowait()
+                if item and item[2]:
+                    self.sender.discard(item[1], item[2])
 
     async def run_live(self):
 

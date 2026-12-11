@@ -78,3 +78,10 @@ Do not run two containers with the same session at once.
 ## Parallel transfers
 
 Files over 10 MB are downloaded and uploaded in parallel chunks (album items upload normally). Set `TRANSFER_WORKERS` (1-8, default 4; 1 turns it off). Higher values can trigger FloodWait.
+
+## Download-ahead queue
+
+With `send_mode: "reupload"`, backfill downloads upcoming items while the current one uploads, and still posts in order.
+
+- `DOWNLOAD_WORKERS` / `UPLOAD_WORKERS`: parallel chunks per file (1-8, default `TRANSFER_WORKERS` or 4)
+- `QUEUE_SIZE`: items downloaded ahead (0-5, default 2; 0 turns it off). Needs disk space for QUEUE_SIZE + 1 items.

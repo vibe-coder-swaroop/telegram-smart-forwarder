@@ -9,12 +9,21 @@ CHUNK = 512 * 1024
 BIG = 10 * 1024 * 1024  # smaller files use Telethon's normal path
 
 
-def workers() -> int:
-    """TRANSFER_WORKERS env var, 1-8 (default 4). 1 turns parallel transfers off."""
+def _env(name: str, default: int, low: int, high: int) -> int:
     try:
-        return max(1, min(8, int(os.getenv("TRANSFER_WORKERS", "4"))))
+        return max(low, min(high, int(os.getenv(name, default))))
     except ValueError:
-        return 4
+        return default
+
+
+def workers(name: str) -> int:
+    """DOWNLOAD_WORKERS / UPLOAD_WORKERS, falling back to TRANSFER_WORKERS (1-8, default 4)."""
+    return _env(name, _env("TRANSFER_WORKERS", 4, 1, 8), 1, 8)
+
+
+def queue_size() -> int:
+    """QUEUE_SIZE: items downloaded ahead of the uploader (0-5, default 2; 0 turns it off)."""
+    return _env("QUEUE_SIZE", 2, 0, 5)
 
 
 async def _gather(coros):
