@@ -42,6 +42,11 @@ def file_uid(msg) -> Optional[str]:
     return None
 
 
+def is_protected(msg=None, chat=None) -> bool:
+    """True if the owner turned on content protection for this message or chat."""
+    return bool(getattr(msg, "noforwards", False) or getattr(chat, "noforwards", False))
+
+
 def describe(msg) -> MsgInfo:
     mtype = media_type_of(msg)
     f = getattr(msg, "file", None) if mtype not in (None, "text") else None

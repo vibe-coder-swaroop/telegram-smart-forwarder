@@ -94,16 +94,33 @@ class Forward:
             source: Source chat ID
             last_message_id: ID of last processed message
         """
-        messages = await self.client.get_messages(source, min_id=last_message_id, limit=None)
         destination_id = self._get_destination_id(source)
+        album = []
 
-        for message in reversed(messages):
-            try:
-                reply_message = await self._handle_reply(message, destination_id)
-                await self._forward_message(destination_id, message, reply_message)
-                last_message_id = max(last_message_id, message.id)
-            except Exception as e:
-                print(f"Error forwarding message: {e}")
+        # Stream oldest-first instead of loading the whole history into memory.
+        async for message in self.client.iter_messages(source, min_id=last_message_id, reverse=True):
+            if album and message.grouped_id != album[0].grouped_id:
+                await self._forward_history_album(destination_id, album)
+                album = []
+            if message.action is not None:
+                continue
+            if message.grouped_id:
+                album.append(message)
+                continue
+            reply_to = await self._handle_reply(message, destination_id)
+            await self._forward_message(destination_id, message, reply_to)
+
+        if album:
+            await self._forward_history_album(destination_id, album)
+
+    async def _forward_history_album(self, destination_id: int, messages: List[Message]) -> None:
+        try:
+            reply_to = await self._get_album_reply(messages, destination_id)
+            sent = await self.message_forward.forward_album(destination_id, messages, reply_to)
+            for original, copy in zip(messages, sent):
+                self._update_history(original, copy)
+        except Exception as e:
+            print(f"Error forwarding album: {e}")
 
     def _get_destination_id(self, source_id: int) -> Optional[int]:
         """Get destination chat ID for a source chat.
@@ -179,7 +196,6 @@ class Forward:
             sent_messages = await self.message_forward.forward_album(
                 destination_id,
                 event.messages,
-                event.text,
                 reply_to
             )
             if sent_messages:

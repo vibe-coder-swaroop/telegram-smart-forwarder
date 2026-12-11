@@ -22,6 +22,7 @@ from source.smartforward.store import Store
 from source.smartforward.tele_utils import (
     FILE_TYPES,
     describe,
+    is_protected,
     source_topic_id,
 )
 
@@ -104,8 +105,8 @@ class RouteRunner:
             or getattr(self.src, "first_name", None)
             or self.cfg.name
         )
-        self.restricted = False  # bool(getattr(self.src, "noforwards", False))
-        
+        self.restricted = is_protected(chat=self.src)
+
         self.key = (
             f"{self.src_id}:"
             f"{self.cfg.source_topic or 0}"
@@ -457,6 +458,10 @@ class RouteRunner:
     # ---------------------------------------------------------
 
     def _eligible(self, m) -> bool:
+
+        if is_protected(m):
+            log.warning("[%s] Message %s is protected; skipped", self.cfg.name, m.id)
+            return False
 
         return getattr(m, "action", None) is None
 

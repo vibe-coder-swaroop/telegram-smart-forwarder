@@ -4,6 +4,7 @@ A powerful Python-based Telegram bot that enables automated message forwarding b
 
 ## Features
 
+- **Protected content is respected**: restricted chats and messages are not copied
 - **Multi-Account Support**: Manage multiple Telegram accounts
 - **Flexible Forwarding**:
   - Forward messages between any combination of groups, channels, and private chats

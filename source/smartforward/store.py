@@ -54,6 +54,7 @@ class Store:
 
     # -- failures -----------------------------------------------------------------
     def record_failed(self, route_key: str, msg_ids: List[int], error: str):
+        self.db.execute("DELETE FROM failed WHERE route_key=? AND msg_ids=?", (route_key, json.dumps(msg_ids)))
         self.db.execute("INSERT INTO failed(route_key, msg_ids, error, at) VALUES(?,?,?,?)",
                         (route_key, json.dumps(msg_ids), error[:500], time.time()))
         self.db.commit()
