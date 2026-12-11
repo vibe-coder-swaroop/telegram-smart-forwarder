@@ -25,7 +25,8 @@ DEFAULTS: Dict = {
     "max_retries": 3,
     "backfill": {"enabled": True, "since": None, "limit": None, "min_id": 0},
     "live": True,
-    "caption": {"ops": [], "max_length": 1024, "overflow": "truncate"},  # overflow: truncate | followup
+    "caption": {"ops": [], "max_length": 1024, "overflow": "truncate"},  # overflow: truncate | followup,
+    "mirror_topics": False
 }
 
 
@@ -45,6 +46,7 @@ class RouteCfg:
     source: Union[int, str]
     source_topic: Optional[int]
     destination: Union[int, str]
+    mirror_topics: bool
     rules: List[RuleCfg]
     delay_seconds: float
     settle_seconds: float
@@ -157,6 +159,7 @@ def parse(data: Dict) -> AppConfig:
             max_retries=int(cfg["max_retries"]),
             backfill=cfg["backfill"],
             live=bool(cfg["live"]),
+            mirror_topics=bool(cfg["mirror_topics"])
         ))
     return app
 

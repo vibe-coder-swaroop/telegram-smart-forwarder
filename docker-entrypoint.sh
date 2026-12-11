@@ -11,6 +11,7 @@ case "$cmd" in
   login)  exec python /app/run.py --login "$@" ;;
   chats)  exec python /app/run.py --list-chats "$@" ;;
   topics) exec python /app/run.py --list-topics "$@" ;;
+  sync-topics) exec python /app/run.py --sync-topics "$@" ;;
   menu)   exec python /app/main.py "$@" ;;
   init)
     if [ -f resources/rules.json ]; then

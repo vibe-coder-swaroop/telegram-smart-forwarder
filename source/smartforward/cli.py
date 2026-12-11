@@ -1,4 +1,5 @@
 """Headless entry point:  python run.py --help"""
+import secrets
 import argparse
 import asyncio
 import logging
@@ -38,14 +39,114 @@ async def list_chats(client):
 
 
 async def list_topics(client, chat):
-    from telethon.tl.functions.messages import GetForumTopicsRequest
+    from telethon import utils
+    from telethon.tl.functions.channels import GetForumTopicsRequest
+
     await client.get_dialogs()
-    entity = await client.get_entity(int(chat) if str(chat).lstrip("-").isdigit() else chat)
-    res = await client(GetForumTopicsRequest(peer=entity, offset_date=None, offset_id=0, offset_topic=0,
-                                             limit=100, q=None))
+    entity = await client.get_entity(
+        int(chat) if str(chat).lstrip("-").isdigit() else chat
+    )
+
+    input_channel = utils.get_input_channel(
+        await client.get_input_entity(entity)
+    )
+
+    res = await client(
+        GetForumTopicsRequest(
+            channel=input_channel,
+            q="",
+            offset_date=None,
+            offset_id=0,
+            offset_topic=0,
+            limit=100
+        )
+    )
+
     print(f"Topics in {getattr(entity, 'title', chat)}:")
     for t in res.topics:
         print(f"{t.id:>8}  {getattr(t, 'title', '')}")
+
+
+
+
+
+async def sync_topics(client, source_chat, destination_chat):
+    """Mirror forum topic titles only; never reads or transfers messages."""
+    from telethon import utils
+    from telethon.tl.functions.channels import (
+        GetForumTopicsRequest,
+        CreateForumTopicRequest,
+    )
+
+    async def get_entity_and_topics(chat):
+        entity = await client.get_entity(
+            int(chat) if str(chat).lstrip("-").isdigit() else chat
+        )
+        channel = utils.get_input_channel(
+            await client.get_input_entity(entity)
+        )
+        result = await client(
+            GetForumTopicsRequest(
+                channel=channel,
+                q="",
+                offset_date=None,
+                offset_id=0,
+                offset_topic=0,
+                limit=100,
+            )
+        )
+        return entity, channel, result.topics
+
+    source, _, source_topics = await get_entity_and_topics(source_chat)
+    destination, destination_channel, destination_topics = (
+        await get_entity_and_topics(destination_chat)
+    )
+
+    if not getattr(source, "forum", False):
+        raise RuntimeError("Source is not a Telegram forum.")
+    if not getattr(destination, "forum", False):
+        raise RuntimeError("Destination is not a Telegram forum.")
+
+    existing = {
+        topic.title.strip(): topic.id
+        for topic in destination_topics
+    }
+
+    created = 0
+    skipped = 0
+
+    print(f"Source: {getattr(source, 'title', source_chat)}")
+    print(f"Destination: {getattr(destination, 'title', destination_chat)}")
+
+    for topic in source_topics:
+        title = topic.title.strip()
+
+        if topic.id == 1 or title.lower() == "general":
+            print("PRESERVED: General")
+            continue
+
+        if title in existing:
+            print(f"EXISTS: {title} (destination ID {existing[title]})")
+            skipped += 1
+            continue
+
+        await client(
+            CreateForumTopicRequest(
+                channel=destination_channel,
+                title=title,
+                random_id=secrets.randbits(63),
+            )
+        )
+
+        print(f"CREATED: {title}")
+        created += 1
+
+    print("\nTopic synchronization finished.")
+    print(f"Created: {created}")
+    print(f"Already existed: {skipped}")
+    print("Existing destination topics were preserved.")
+
+
 
 
 def _pick_credentials(phone):
@@ -126,6 +227,9 @@ async def _amain(args):
             await list_chats(client)
         elif args.list_topics:
             await list_topics(client, args.list_topics)
+        elif args.sync_topics:
+            source_chat, destination_chat = args.sync_topics
+            await sync_topics(client, source_chat, destination_chat)
         else:
             await run_with_client(client, args.config, args.mode, args.dry_run, args.retry_failed)
     finally:
@@ -142,6 +246,12 @@ def main(argv=None):
     p.add_argument("--login", action="store_true", help="log in interactively, save the session and exit")
     p.add_argument("--list-chats", action="store_true", help="print chat ids and exit")
     p.add_argument("--list-topics", metavar="CHAT", help="print forum topic ids of a group and exit")
+    p.add_argument(
+    "--sync-topics",
+    nargs=2,
+    metavar=("SOURCE", "DESTINATION"),
+    help="create missing destination forum topics using source topic titles only"
+)
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
     setup_logging(args.verbose)
