@@ -78,3 +78,18 @@ Do not run two containers with the same session at once.
 ## Parallel transfers
 
 Files over 10 MB are downloaded and uploaded in parallel chunks (album items upload normally). Set `TRANSFER_WORKERS` (1-8, default 4; 1 turns it off). Higher values can trigger FloodWait.
+
+## Download-ahead queue
+
+With `send_mode: "reupload"`, backfill downloads upcoming items while the current one uploads, and still posts in order.
+
+- `DOWNLOAD_WORKERS` / `UPLOAD_WORKERS`: parallel chunks per file (1-8, default `TRANSFER_WORKERS` or 4)
+- `QUEUE_SIZE`: items downloaded ahead (0-5, default 2; 0 turns it off). Needs disk space for QUEUE_SIZE + 1 items.
+
+## Queue mode
+
+`python run.py --queue` scans the source first, logs a numbered queue (per topic), then downloads and re-uploads each file in source order. It stops at the first failure so the order is kept; run it again to resume. Text-only posts are not queued and live mode is off. Add `--dry-run` to only list the queue. Set `mirror_topics: true` to keep forum topics.
+
+## Resume
+
+Run the same command again after a stop or crash. Files already posted are skipped, and a partly downloaded file over 10 MB continues from `media/partial/`. Uploads restart from the beginning. Delete `media/partial/` to discard partial files.

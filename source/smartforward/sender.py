@@ -71,6 +71,29 @@ class Sender:
     def __init__(self, client, media_dir: str = "media"):
         self.client = client
         self.media_dir = media_dir
+        self._staged = {}  # id(message) -> file downloaded ahead of time
+
+    async def prefetch(self, msgs: list, retries: int) -> str:
+        """Download media before its turn to upload. Returns the temp folder."""
+        work = os.path.join(self.media_dir, uuid.uuid4().hex)
+        try:
+            for i, m in enumerate(msgs):
+                folder = os.path.join(work, str(i))
+                os.makedirs(folder, exist_ok=True)
+                p = await with_retry(lambda: self._download(m, folder), retries, f"download msg {m.id}")
+                if p:
+                    self._staged[id(m)] = p
+        except Exception as e:  # the upload stage tries again and records any failure
+            log.warning("Download ahead failed (%s: %s)", type(e).__name__, e)
+        except BaseException:
+            self.discard(msgs, work)
+            raise
+        return work
+
+    def discard(self, msgs: list, work: str) -> None:
+        for m in msgs:
+            self._staged.pop(id(m), None)
+        shutil.rmtree(work, ignore_errors=True)
 
     async def send_text(self, dest, text: str, reply_to: Optional[int], retries: int) -> List:
         res = await with_retry(lambda: self.client.send_message(dest, text, reply_to=reply_to), retries, "send text")
@@ -100,13 +123,14 @@ class Sender:
         return await self._reupload(msgs, dest, captions, reply_to, retries)
 
     async def _download(self, m, folder: str):
-        n = transfer.workers()
+        n = transfer.workers("DOWNLOAD_WORKERS")
         doc = getattr(m, "document", None)
-        if n > 1 and (getattr(doc, "size", 0) or 0) > transfer.BIG:
+        if (getattr(doc, "size", 0) or 0) > transfer.BIG:
             info = getattr(m, "file", None)
             name = os.path.basename(getattr(info, "name", None) or "") or f"{m.id}{getattr(info, 'ext', None) or ''}"
             return await transfer.download(self.client, doc, os.path.join(folder, name), n,
-                                           _progress(f"download {m.id}"))
+                                           _progress(f"download {m.id}"),
+                                           partial_dir=os.path.join(self.media_dir, "partial"))
         return await self.client.download_media(
             m, file=folder + os.sep, progress_callback=_progress(f"download {m.id}"))
 
@@ -117,6 +141,8 @@ class Sender:
             limit = asyncio.Semaphore(3)  # album items downloaded at once
 
             async def fetch(i, m):
+                if id(m) in self._staged:
+                    return self._staged[id(m)]
                 async with limit:
                     folder = os.path.join(work, str(i))  # separate folders: names may repeat
                     os.makedirs(folder, exist_ok=True)
@@ -154,7 +180,7 @@ class Sender:
                         pass
             elif doc is not None and not getattr(m, "sticker", None):
                 kwargs["force_document"] = True
-            n = transfer.workers()
+            n = transfer.workers("UPLOAD_WORKERS")
             if n > 1 and os.path.isfile(path) and os.path.getsize(path) > transfer.BIG:
                 if doc is not None:  # a pre-uploaded handle needs the original metadata
                     kwargs["attributes"] = list(getattr(doc, "attributes", []) or [])

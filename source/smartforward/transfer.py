@@ -9,12 +9,21 @@ CHUNK = 512 * 1024
 BIG = 10 * 1024 * 1024  # smaller files use Telethon's normal path
 
 
-def workers() -> int:
-    """TRANSFER_WORKERS env var, 1-8 (default 4). 1 turns parallel transfers off."""
+def _env(name: str, default: int, low: int, high: int) -> int:
     try:
-        return max(1, min(8, int(os.getenv("TRANSFER_WORKERS", "4"))))
+        return max(low, min(high, int(os.getenv(name, default))))
     except ValueError:
-        return 4
+        return default
+
+
+def workers(name: str) -> int:
+    """DOWNLOAD_WORKERS / UPLOAD_WORKERS, falling back to TRANSFER_WORKERS (1-8, default 4)."""
+    return _env(name, _env("TRANSFER_WORKERS", 4, 1, 8), 1, 8)
+
+
+def queue_size() -> int:
+    """QUEUE_SIZE: items downloaded ahead of the uploader (0-5, default 2; 0 turns it off)."""
+    return _env("QUEUE_SIZE", 2, 0, 5)
 
 
 async def _gather(coros):
@@ -28,31 +37,71 @@ async def _gather(coros):
         raise
 
 
-async def download(client, document, path: str, n: int, progress=None) -> str:
+_active = set()  # documents with a partial file in use
+
+
+def _done_chunks(part: str, state: str) -> int:
+    """How many chunks from the start are already on disk."""
+    try:
+        with open(state) as f:
+            done = {int(x) for x in f.read().split()}
+        k = 0
+        while k in done:
+            k += 1
+        return k if os.path.getsize(part) >= k * CHUNK else 0
+    except (OSError, ValueError):
+        return 0
+
+
+async def download(client, document, path: str, n: int, progress=None, partial_dir: str = None) -> str:
+    """Parallel download. With partial_dir, an interrupted download continues next time."""
     size = document.size
     parts = (size + CHUNK - 1) // CHUNK
-    n = min(n, parts)
-    done = 0
+    key = getattr(document, "id", None)
+    resume = bool(partial_dir) and key is not None and key not in _active
+    target, state, start = path, None, 0
+    if resume:
+        os.makedirs(partial_dir, exist_ok=True)
+        target = os.path.join(partial_dir, f"{key}-{size}.part")
+        state = target + ".done"
+        start = min(_done_chunks(target, state), parts)
+        _active.add(key)
+    n = min(n, parts - start)
+    done = min(start * CHUNK, size)
 
-    with open(path, "wb") as out:
-        async def worker(i):
-            nonlocal done
-            pos = i * CHUNK
-            async for data in client.iter_download(document, offset=pos, stride=n * CHUNK,
-                                                   limit=len(range(i, parts, n)),
-                                                   request_size=CHUNK, file_size=size):
-                out.seek(pos)
-                out.write(data)
-                pos += n * CHUNK
-                done += len(data)
-                if progress:
-                    progress(done, size)
+    try:
+        if state:  # keep only the chunks we trust
+            with open(state, "w") as f:
+                f.write("".join(f"{i}\n" for i in range(start)))
+        with open(target, "r+b" if start else "wb") as out, open(state or os.devnull, "a") as log:
+            async def worker(i):
+                nonlocal done
+                index = start + i
+                async for data in client.iter_download(document, offset=index * CHUNK, stride=n * CHUNK,
+                                                       limit=len(range(index, parts, n)),
+                                                       request_size=CHUNK, file_size=size):
+                    out.seek(index * CHUNK)
+                    out.write(data)
+                    out.flush()
+                    if len(data) == min(CHUNK, size - index * CHUNK):
+                        log.write(f"{index}\n")
+                        log.flush()
+                    index += n
+                    done += len(data)
+                    if progress:
+                        progress(done, size)
 
-        await _gather(worker(i) for i in range(n))
+            await _gather(worker(i) for i in range(n))
 
-    if done != size:
-        raise IOError(f"incomplete download: {done} of {size} bytes")
-    return path
+        if done != size:
+            raise IOError(f"incomplete download: {done} of {size} bytes")
+        if resume:
+            os.replace(target, path)
+            os.remove(state)
+        return path
+    finally:
+        if resume:
+            _active.discard(key)
 
 
 async def upload(client, path: str, n: int, progress=None):

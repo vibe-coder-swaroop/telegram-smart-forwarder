@@ -19,6 +19,7 @@ from source.smartforward.config import AppConfig, RouteCfg, RuleCfg
 from source.smartforward.matcher import combine, matches
 from source.smartforward.sender import Sender
 from source.smartforward.store import Store
+from source.smartforward import transfer
 from source.smartforward.tele_utils import (
     FILE_TYPES,
     describe,
@@ -65,6 +66,7 @@ class RouteRunner:
         self.store = store
         self.sender = sender
         self.dry_run = dry_run
+        self.queue_mode = False
 
         self.src = None
         self.dest = None
@@ -361,6 +363,18 @@ class RouteRunner:
             start,
         )
 
+        units = self._backfill_units(kwargs)
+        if self.queue_mode:
+            units = self._queued_units(units)
+        await self._pipeline(units)
+
+        log.info(
+            "[%s] Backfill finished: %s",
+            self.cfg.name,
+            self.stats,
+        )
+
+    async def _backfill_units(self, kwargs):
         group = []
         gid = None
 
@@ -380,14 +394,14 @@ class RouteRunner:
                 or len(group) >= 10
             ):
 
-                await self._process(Unit(group))
+                yield Unit(group)
 
                 group = []
                 gid = None
 
             if current_gid is None:
 
-                await self._process(Unit([m]))
+                yield Unit([m])
 
             else:
 
@@ -395,13 +409,95 @@ class RouteRunner:
                 gid = current_gid
 
         if group:
-            await self._process(Unit(group))
+            yield Unit(group)
 
-        log.info(
-            "[%s] Backfill finished: %s",
-            self.cfg.name,
-            self.stats,
-        )
+    def _to_prefetch(self, unit: Unit) -> list:
+        """Messages that will need a download, so skipped items are not fetched."""
+        if self.dry_run or self.cfg.send_mode != "reupload":
+            return []
+        return self._pending(unit)
+
+    def _pending(self, unit: Unit) -> list:
+        """Media in this unit that a rule matches and that was not sent before."""
+        cfg = self.cfg
+        pairs = [(m, describe(m)) for m in unit.msgs if self._eligible(m)]
+        pairs = [(m, i) for m, i in pairs if i.media_types]
+        if not pairs or self._select_rule([i for _, i in pairs]) is None:
+            return []
+        return [
+            m for m, i in pairs
+            if i.media_types - {"text"} and "unsupported" not in i.media_types
+            and not (cfg.skip_duplicates and self.store.was_sent(self.src_id, m.id, self.dest_id))
+            and not (cfg.dedupe_by_file and i.uid and cfg.dedupe_scope != "topic"
+                     and self.store.file_sent(self.dest_id, None, i.uid))
+        ]
+
+    async def _queued_units(self, units):
+        """Scan the whole source first, list the queue, then hand it out in source order."""
+        queue = []  # message ids only; messages are re-read just before download
+        per_topic = {}
+        async for unit in units:
+            msgs = self._pending(unit)
+            if not msgs:
+                continue
+            topic = source_topic_id(msgs[0]) or 1
+            for m in msgs:
+                per_topic[topic] = per_topic.get(topic, 0) + 1
+                info = describe(m)
+                log.info("[%s] queue %d: topic %s #%d msg %s %s %s", self.cfg.name,
+                         sum(per_topic.values()), topic, per_topic[topic], m.id,
+                         "/".join(sorted(info.media_types - {"text"})), info.filename or "")
+            queue.append([m.id for m in unit.msgs])
+        log.info("[%s] Scan finished: %d files in %d topic(s)", self.cfg.name,
+                 sum(per_topic.values()), len(per_topic))
+        if self.dry_run:
+            return
+        for ids in queue:
+            msgs = [m for m in await self.client.get_messages(self.src, ids=ids) if m]
+            if msgs:
+                yield Unit(msgs)
+            else:
+                log.warning("[%s] Messages %s no longer exist; skipped", self.cfg.name, ids)
+
+    async def _pipeline(self, units):
+        """Download ahead in one task while this one uploads in the original order."""
+        size = transfer.queue_size()
+        if size == 0:
+            async for unit in units:
+                await self._process(unit)
+            return
+
+        queue = asyncio.Queue()
+        slots = asyncio.Semaphore(size + 1)  # waiting items plus the one uploading
+
+        async def downloader():
+            try:
+                async for unit in units:
+                    await slots.acquire()
+                    msgs = self._to_prefetch(unit)
+                    work = await self.sender.prefetch(msgs, self.cfg.max_retries) if msgs else None
+                    queue.put_nowait((unit, msgs, work))
+            finally:
+                queue.put_nowait(None)
+
+        task = asyncio.create_task(downloader())
+        try:
+            while (item := await queue.get()) is not None:
+                unit, msgs, work = item
+                try:
+                    await self._process(unit)
+                finally:
+                    if work:
+                        self.sender.discard(msgs, work)
+                    slots.release()
+            await task  # surface errors from reading the source
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            while not queue.empty():
+                item = queue.get_nowait()
+                if item and item[2]:
+                    self.sender.discard(item[1], item[2])
 
     async def run_live(self):
 
@@ -523,6 +619,11 @@ class RouteRunner:
             else:
 
                 ok = await self._deliver(pairs, rule)
+
+        if not ok and self.queue_mode:
+            raise RuntimeError(
+                f"Queue stopped at messages {[m.id for m in unit.msgs]} to keep the order. "
+                "Fix the problem and run --queue again.")
 
         if ok and advance and not self.dry_run:
 
@@ -853,6 +954,7 @@ async def run_all(
     dry_run: bool = False,
     retry_failed: bool = False,
     media_dir: str = "media",
+    queue: bool = False,
 ):
     """Run routes in backfill, live, or both modes."""
 
@@ -875,6 +977,9 @@ async def run_all(
             dry_run,
         )
 
+        if queue:  # always download from the source, then upload
+            route.send_mode = "reupload"
+            runner.queue_mode = True
         await runner.resolve()
 
         runners.append(runner)
@@ -886,8 +991,8 @@ async def run_all(
 
         return runners
 
-    do_live = mode in ("live", "both")
-    do_backfill = mode in ("backfill", "both")
+    do_live = not queue and mode in ("live", "both")
+    do_backfill = queue or mode in ("backfill", "both")
 
     if do_live:
 
