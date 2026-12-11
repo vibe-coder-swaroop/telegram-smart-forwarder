@@ -169,11 +169,13 @@ def _pick_credentials(phone):
     return creds[0]
 
 
-async def run_with_client(client, config_path=DEFAULT_CONFIG, mode="both", dry_run=False, retry_failed=False):
+async def run_with_client(client, config_path=DEFAULT_CONFIG, mode="both", dry_run=False, retry_failed=False,
+                          queue=False):
     app = cfgmod.load(config_path)
     store = Store(DEFAULT_DB)
     try:
-        runners = await run_all(client, app, store, mode=mode, dry_run=dry_run, retry_failed=retry_failed)
+        runners = await run_all(client, app, store, mode=mode, dry_run=dry_run, retry_failed=retry_failed,
+                                queue=queue)
         for r in runners:
             logging.getLogger("smartforward").info("[%s] summary: %s", r.cfg.name, r.stats)
     finally:
@@ -231,7 +233,7 @@ async def _amain(args):
             source_chat, destination_chat = args.sync_topics
             await sync_topics(client, source_chat, destination_chat)
         else:
-            await run_with_client(client, args.config, args.mode, args.dry_run, args.retry_failed)
+            await run_with_client(client, args.config, args.mode, args.dry_run, args.retry_failed, args.queue)
     finally:
         await client.disconnect()
 
@@ -242,6 +244,8 @@ def main(argv=None):
     p.add_argument("--mode", choices=["both", "backfill", "live"], default="both")
     p.add_argument("--dry-run", action="store_true", help="log what would be sent; send and record nothing")
     p.add_argument("--retry-failed", action="store_true", help="re-process items that failed earlier, then exit")
+    p.add_argument("--queue", action="store_true",
+                   help="scan all media first, then download and re-upload in source order")
     p.add_argument("--phone", help="which saved account to use (default: first / 'account' in rules.json)")
     p.add_argument("--login", action="store_true", help="log in interactively, save the session and exit")
     p.add_argument("--list-chats", action="store_true", help="print chat ids and exit")
