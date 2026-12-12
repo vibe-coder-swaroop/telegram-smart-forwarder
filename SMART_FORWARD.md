@@ -111,3 +111,45 @@ Run the same command again after a stop or crash. Files already posted are skipp
 In Docker, put the env values in `.env`; for queue mode set `command: ["run", "--queue"]` or run `docker compose run --rm forwarder run --queue`.
 
 Before each download the app checks free disk space, and it never uploads a file whose size differs from the original. Partial downloads untouched for 7 days are deleted.
+
+## Control from Telegram (bot)
+
+1. Create a bot with @BotFather and copy its token. Find your numeric id with @userinfobot.
+2. Put `BOT_TOKEN` and `BOT_ADMIN_IDS` (comma-separated ids) in `.env`.
+3. Run `python run.py --bot` (Docker: set `command: ["bot"]`, or `docker compose run --rm forwarder bot`). Log in once first with `--login`.
+4. Open the bot in Telegram and press Start.
+
+| Command | Does |
+|---|---|
+| `/status` | progress, failed counts, current job |
+| `/run [backfill\|live\|both] [dry]` | start forwarding |
+| `/queue [dry]` | scan all media, then download and upload in order |
+| `/retry` | retry failed items |
+| `/stop` | stop the current job (it resumes next time) |
+| `/logs` | last log lines |
+
+Only the listed admin ids get answers, in private chat only. One job runs at a time, and you get a message when it finishes, stops or fails. If the token leaks, revoke it in @BotFather with `/revoke`.
+
+### Buttons and the "New forward" wizard
+
+Send `/menu` to the bot for buttons (New forward, Status, Logs, Run saved rules, Retry failed, Stop). **New forward** asks, one step at a time:
+
+1. the source group or channel (and its topic, or all topics)
+2. the destination group or channel (and its topic, or mirror the source topics, creating missing ones)
+3. how to send: Auto (copy directly, download and upload only if needed) or Re-upload (always download first)
+4. what to run: queue (scan first, then download and upload in order), backfill, backfill + live, or live only
+5. a summary with a dry-run switch, then Start
+
+Chats are listed from your logged-in account with pages and a search button. Chats with content protection are marked 🔒 and cannot be chosen as a source. A forward started this way does not change `rules.json`; every message goes to the topic you chose.
+
+### Editing rules.json from Telegram
+
+Send `/rules` (or press **⚙ Edit rules** in `/menu`). Everything in `rules.json` can be changed with buttons and typed answers, and nothing is written until you press **💾 Save**:
+
+- **Global settings:** send mode, live, old-message options (since, limit, start id), duplicate checks, topic mirroring, replies, unmatched/failure behaviour, retries, delays, account.
+- **Routes:** add, rename or delete; pick the source and destination from your chats (with search) or type an id or @username; pick the source topic.
+- **Route settings:** override any global setting for one route (✎ marks overrides; ↺ goes back to the global value).
+- **Rules:** add, rename, delete and reorder (first match wins); choose file types, words, extensions, regex and size limits; pick the destination topic from the destination's topics.
+- **Caption steps** (global, per route or per rule): add, reorder and edit replace, remove links/@usernames/#hashtags, remove lines, prepend, append, template and set-if-empty; max length and overflow.
+
+Save checks the whole file the same way the app does when it starts. If something is wrong you get the reason and the file stays untouched. A copy of the previous file is kept as `rules.json.bak`. A running job keeps its old rules; the next run uses the saved file. **👁 Show JSON** shows the current draft, and **↩ Discard changes** reloads the file.
