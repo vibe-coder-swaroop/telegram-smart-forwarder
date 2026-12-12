@@ -3,6 +3,7 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
 use std::{str::FromStr, time::Duration};
+use tsf_core::JobState;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct TransferJob {
@@ -48,7 +49,7 @@ pub async fn connect(url: &str) -> Result<SqlitePool, sqlx::Error> {
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(10));
     SqlitePoolOptions::new()
-        .max_connections(5)
+        .max_connections(1)
         .connect_with(opts)
         .await
 }
@@ -80,13 +81,16 @@ pub async fn get_job(pool: &SqlitePool, id: &str) -> Result<TransferJob, Reposit
 pub async fn transition_job(
     pool: &SqlitePool,
     id: &str,
-    expected_state: &str,
-    next_state: &str,
+    expected_state: JobState,
+    next_state: JobState,
 ) -> Result<(), RepositoryError> {
+    if !expected_state.can_transition_to(next_state) {
+        return Err(RepositoryError::Conflict);
+    }
     let result = sqlx::query("UPDATE transfer_jobs SET state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ?")
-        .bind(next_state)
+        .bind(next_state.as_str())
         .bind(id)
-        .bind(expected_state)
+        .bind(expected_state.as_str())
         .execute(pool)
         .await?;
     if result.rows_affected() == 1 {
@@ -97,38 +101,33 @@ pub async fn transition_job(
 }
 
 pub async fn claim_pending_job(pool: &SqlitePool) -> Result<Option<TransferJob>, RepositoryError> {
-    let mut tx = pool.begin().await?;
-    let candidate = sqlx::query_as::<_, TransferJob>("SELECT * FROM transfer_jobs WHERE state = 'pending' ORDER BY created_at, id LIMIT 1")
-        .fetch_optional(&mut *tx)
-        .await?;
-    if let Some(job) = candidate {
-        let changed = sqlx::query("UPDATE transfer_jobs SET state = 'downloading', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = 'pending'")
-            .bind(&job.id)
-            .execute(&mut *tx)
-            .await?;
-        if changed.rows_affected() == 1 {
-            tx.commit().await?;
-            return Ok(Some(get_job(pool, &job.id).await?));
-        }
-    }
-    tx.commit().await?;
-    Ok(None)
+    let claimed = sqlx::query_as::<_, TransferJob>(
+        "UPDATE transfer_jobs SET state = 'downloading', updated_at = CURRENT_TIMESTAMP WHERE id = (SELECT id FROM transfer_jobs WHERE state = 'pending' ORDER BY created_at, id LIMIT 1) AND state = 'pending' RETURNING *",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(claimed)
 }
 
 pub async fn record_retryable_failure(
     pool: &SqlitePool,
     id: &str,
+    expected_state: JobState,
     error: &str,
 ) -> Result<(), RepositoryError> {
-    let result = sqlx::query("UPDATE transfer_jobs SET state = 'failed_retryable', retry_count = retry_count + 1, last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+    if !expected_state.can_transition_to(JobState::FailedRetryable) {
+        return Err(RepositoryError::Conflict);
+    }
+    let result = sqlx::query("UPDATE transfer_jobs SET state = 'failed_retryable', retry_count = retry_count + 1, last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ?")
         .bind(error)
         .bind(id)
+        .bind(expected_state.as_str())
         .execute(pool)
         .await?;
     if result.rows_affected() == 1 {
         Ok(())
     } else {
-        Err(RepositoryError::NotFound)
+        Err(RepositoryError::Conflict)
     }
 }
 
@@ -142,39 +141,49 @@ mod tests {
         pool
     }
 
+    async fn sample_job(id: &str, message_id: i64) -> NewTransferJob {
+        NewTransferJob {
+            id: id.into(),
+            route_id: Some("route-1".into()),
+            source_chat_id: 10,
+            source_message_id: message_id,
+            destination_chat_id: Some(30),
+        }
+    }
+
     #[tokio::test]
     async fn creates_claims_and_transitions_job() {
         let pool = test_pool().await;
-        let job = NewTransferJob {
-            id: "job-1".into(),
-            route_id: Some("route-1".into()),
-            source_chat_id: 10,
-            source_message_id: 20,
-            destination_chat_id: Some(30),
-        };
-        create_job(&pool, &job).await.unwrap();
+        create_job(&pool, &sample_job("job-1", 20)).await.unwrap();
         let claimed = claim_pending_job(&pool).await.unwrap().unwrap();
         assert_eq!(claimed.id, "job-1");
         assert_eq!(claimed.state, "downloading");
-        transition_job(&pool, "job-1", "downloading", "downloaded")
+        transition_job(&pool, "job-1", JobState::Downloading, JobState::Downloaded)
             .await
             .unwrap();
         assert_eq!(get_job(&pool, "job-1").await.unwrap().state, "downloaded");
     }
 
     #[tokio::test]
-    async fn rejects_stale_state_update() {
+    async fn rejects_stale_and_illegal_state_updates() {
         let pool = test_pool().await;
-        let job = NewTransferJob {
-            id: "job-2".into(),
-            route_id: Some("route-1".into()),
-            source_chat_id: 10,
-            source_message_id: 21,
-            destination_chat_id: None,
-        };
-        create_job(&pool, &job).await.unwrap();
+        create_job(&pool, &sample_job("job-2", 21)).await.unwrap();
         assert!(matches!(
-            transition_job(&pool, "job-2", "downloading", "downloaded").await,
+            transition_job(&pool, "job-2", JobState::Downloading, JobState::Downloaded).await,
+            Err(RepositoryError::Conflict)
+        ));
+        assert!(matches!(
+            transition_job(&pool, "job-2", JobState::Pending, JobState::Delivered).await,
+            Err(RepositoryError::Conflict)
+        ));
+    }
+
+    #[tokio::test]
+    async fn does_not_overwrite_terminal_delivery_with_failure() {
+        let pool = test_pool().await;
+        create_job(&pool, &sample_job("job-3", 22)).await.unwrap();
+        assert!(matches!(
+            record_retryable_failure(&pool, "job-3", JobState::Delivered, "late error").await,
             Err(RepositoryError::Conflict)
         ));
     }
