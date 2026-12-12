@@ -11,6 +11,10 @@ services:
       TG_API_ID: ${TG_API_ID:-}
       TG_API_HASH: ${TG_API_HASH:-}
       TG_PHONE: ${TG_PHONE:-}
+      TRANSFER_WORKERS: ${TRANSFER_WORKERS:-}
+      DOWNLOAD_WORKERS: ${DOWNLOAD_WORKERS:-}
+      UPLOAD_WORKERS: ${UPLOAD_WORKERS:-}
+      QUEUE_SIZE: ${QUEUE_SIZE:-}
     volumes:
       - ./data:/app/data             # rules.json, sessions, database, logs
     command: ["run"]                 # backfill, then live. Override: ["run", "--mode", "live"]

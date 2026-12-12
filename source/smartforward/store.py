@@ -67,5 +67,15 @@ class Store:
         self.db.execute("DELETE FROM failed WHERE id=?", (row_id,))
         self.db.commit()
 
+    # -- status -------------------------------------------------------------------
+    def count_sent(self) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM sent").fetchone()[0]
+
+    def checkpoints(self):
+        return dict(self.db.execute("SELECT route_key, last_id FROM checkpoints").fetchall())
+
+    def count_failed(self, route_key: str) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM failed WHERE route_key=?", (route_key,)).fetchone()[0]
+
     def close(self):
         self.db.close()

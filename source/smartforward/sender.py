@@ -33,7 +33,7 @@ async def with_retry(factory, retries: int, what: str):
             wait = int(getattr(e, "seconds", 30)) + 1
             log.warning("FloodWait during %s: sleeping %ss", what, wait)
             await asyncio.sleep(wait)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, transfer.NoRetry):
             raise
         except Exception as e:
             attempt += 1
@@ -72,6 +72,7 @@ class Sender:
         self.client = client
         self.media_dir = media_dir
         self._staged = {}  # id(message) -> file downloaded ahead of time
+        transfer.cleanup_partials(media_dir)
 
     async def prefetch(self, msgs: list, retries: int) -> str:
         """Download media before its turn to upload. Returns the temp folder."""
@@ -125,14 +126,20 @@ class Sender:
     async def _download(self, m, folder: str):
         n = transfer.workers("DOWNLOAD_WORKERS")
         doc = getattr(m, "document", None)
-        if (getattr(doc, "size", 0) or 0) > transfer.BIG:
+        size = getattr(doc, "size", 0) or 0
+        if size:
+            transfer.check_space(self.media_dir, size)
+        if size > transfer.BIG:
             info = getattr(m, "file", None)
             name = os.path.basename(getattr(info, "name", None) or "") or f"{m.id}{getattr(info, 'ext', None) or ''}"
             return await transfer.download(self.client, doc, os.path.join(folder, name), n,
                                            _progress(f"download {m.id}"),
                                            partial_dir=os.path.join(self.media_dir, "partial"))
-        return await self.client.download_media(
+        path = await self.client.download_media(
             m, file=folder + os.sep, progress_callback=_progress(f"download {m.id}"))
+        if path and size and os.path.getsize(path) != size:  # never upload a truncated file
+            raise IOError(f"download of message {m.id} is incomplete: {os.path.getsize(path)} of {size} bytes")
+        return path
 
     async def _reupload(self, msgs: list, dest, captions: List[str], reply_to, retries: int) -> List:
         work = os.path.join(self.media_dir, uuid.uuid4().hex)

@@ -8,7 +8,7 @@ import heapq
 import itertools
 import logging
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Optional
 
 from source.smartforward.caption import (
     apply_ops,
@@ -21,7 +21,6 @@ from source.smartforward.sender import Sender
 from source.smartforward.store import Store
 from source.smartforward import transfer
 from source.smartforward.tele_utils import (
-    FILE_TYPES,
     describe,
     is_protected,
     source_topic_id,
