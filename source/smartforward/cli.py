@@ -2,12 +2,16 @@
 import secrets
 import argparse
 import asyncio
+import copy
+import json
 import logging
 import logging.handlers
 import os
 import sys
+import time
 
 from source.smartforward import config as cfgmod
+from source.smartforward import progress
 from source.smartforward.engine import run_all
 from source.smartforward.store import Store
 
@@ -194,16 +198,102 @@ def show_status(config_path=DEFAULT_CONFIG, db_path=DEFAULT_DB, media_dir="media
     print(status_text(db_path, media_dir))
 
 
+def _load_raw(config_path: str) -> dict:
+    cfgmod.load(config_path)  # raises the usual readable ConfigError for a missing or broken file
+    with open(config_path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _describe_run(raw: dict, mode: str, queue: bool, dry_run: bool, retry_failed: bool) -> str:
+    names = ", ".join(str(r.get("name", "route")) for r in raw.get("routes", []))[:60]
+    kind = "queue" if queue else "retry failed" if retry_failed else mode
+    return f"{names} ({kind}{', dry run' if dry_run else ''})"
+
+
 async def run_with_client(client, config_path=DEFAULT_CONFIG, mode="both", dry_run=False, retry_failed=False,
-                          queue=False, app=None):
-    app = app or cfgmod.load(config_path)
+                          queue=False, raw=None, session=None, label=None):
+    """Run once. Every run is a session; pass session=<id> to resume one with its saved settings and rules."""
+    log = logging.getLogger("smartforward")
     store = Store(DEFAULT_DB)
     try:
-        runners = await run_all(client, app, store, mode=mode, dry_run=dry_run, retry_failed=retry_failed,
-                                queue=queue)
-        for r in runners:
-            logging.getLogger("smartforward").info("[%s] summary: %s", r.cfg.name, r.stats)
-        return runners
+        store.mark_stale()
+        if session:
+            row = store.find_session(session)
+            if row is None:
+                raise cfgmod.ConfigError(f"No session '{session}'. List them with --sessions.")
+            if progress.effective_status(row) == "running":
+                raise cfgmod.ConfigError(f"Session {row['id']} is still running.")
+            mode, dry_run, queue, retry_failed = row["mode"], bool(row["dry_run"]), bool(row["queue"]), \
+                bool(row["retry_failed"])
+            raw, sid = json.loads(row["config"]), row["id"]
+            store.update_session(sid, status="running", runs=row["runs"] + 1, ended=None, error=None,
+                                 updated=time.time())
+            log.info("Resuming session %s (run %d)", sid, row["runs"] + 1)
+        else:
+            raw = raw if raw is not None else _load_raw(config_path)
+            sid = None
+        app = cfgmod.parse(copy.deepcopy(raw))
+        if sid is None:
+            sid = store.new_session(label or _describe_run(raw, mode, queue, dry_run, retry_failed), mode, dry_run,
+                                    queue, retry_failed, json.dumps(raw))
+            log.info("Session %s started (resume later with --resume %s)", sid, sid)
+
+        tracker = progress.Tracker(store, sid)
+        progress.CURRENT["tracker"] = tracker
+
+        async def heartbeat():
+            while True:
+                await asyncio.sleep(5)
+                tracker.flush()
+
+        beat = asyncio.create_task(heartbeat())
+        status, error = "finished", None
+        try:
+            runners = await run_all(client, app, store, mode=mode, dry_run=dry_run, retry_failed=retry_failed,
+                                    queue=queue, tracker=tracker)
+            for r in runners:
+                log.info("[%s] summary: %s", r.cfg.name, r.stats)
+            return runners
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            status = "stopped"
+            raise
+        except Exception as e:
+            status, error = "failed", f"{type(e).__name__}: {e}"
+            raise
+        finally:
+            beat.cancel()
+            await asyncio.gather(beat, return_exceptions=True)
+            stats = [r.stats for r in tracker.runners]
+            store.update_session(sid, status=status, ended=time.time(), updated=time.time(), error=error,
+                                 sent=sum(s.get("sent", 0) for s in stats), failed=sum(s.get("failed", 0) for s in stats),
+                                 skipped=sum(s.get("skipped", 0) for s in stats))
+            log.info("Session %s %s. Resume with --resume %s", sid, status, sid)
+            progress.CURRENT["tracker"] = None
+    finally:
+        store.close()
+
+
+def progress_report(db_path=None) -> str:
+    return _report(lambda store: progress.progress_text(store, progress.CURRENT["tracker"]), db_path)
+
+
+def sessions_report(db_path=None) -> str:
+    return _report(lambda store: progress.sessions_text(store), db_path)
+
+
+def session_report(ident: str, db_path=None) -> str:
+    return _report(lambda store: progress.session_text(store, ident), db_path)
+
+
+def _report(make, db_path=None) -> str:
+    db_path = db_path or DEFAULT_DB
+    if not os.path.exists(db_path):
+        return "Nothing recorded yet (no database)."
+    store = Store(db_path)
+    try:
+        return make(store)
+    except ValueError as e:  # an ambiguous session id
+        return str(e)
     finally:
         store.close()
 
@@ -265,6 +355,8 @@ async def _amain(args):
         elif args.sync_topics:
             source_chat, destination_chat = args.sync_topics
             await sync_topics(client, source_chat, destination_chat)
+        elif args.resume:
+            await run_with_client(client, args.config, session=args.resume)
         else:
             await run_with_client(client, args.config, args.mode, args.dry_run, args.retry_failed, args.queue)
     finally:
@@ -281,6 +373,10 @@ def main(argv=None):
                    help="scan all media first, then download and re-upload in source order")
     p.add_argument("--bot", action="store_true", help="control the forwarder from Telegram (needs BOT_TOKEN)")
     p.add_argument("--status", action="store_true", help="show progress and failed counts, then exit")
+    p.add_argument("--progress", action="store_true", help="show what is downloading and uploading now, then exit")
+    p.add_argument("--sessions", action="store_true", help="list recent runs (sessions) with their ids, then exit")
+    p.add_argument("--session", metavar="ID", help="show the details of one session, then exit")
+    p.add_argument("--resume", metavar="ID", help="continue a session with its saved settings and rules")
     p.add_argument("--phone", help="which saved account to use (default: first / 'account' in rules.json)")
     p.add_argument("--login", action="store_true", help="log in interactively, save the session and exit")
     p.add_argument("--list-chats", action="store_true", help="print chat ids and exit")
@@ -296,6 +392,11 @@ def main(argv=None):
     if args.status:
         show_status(args.config)
         return
+    for flag, report in ((args.progress, progress_report), (args.sessions, sessions_report),
+                         (args.session, lambda: session_report(args.session))):
+        if flag:
+            print(report())
+            return
     setup_logging(args.verbose)
     import signal
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))  # docker stop => clean exit

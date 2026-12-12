@@ -954,6 +954,7 @@ async def run_all(
     retry_failed: bool = False,
     media_dir: str = "media",
     queue: bool = False,
+    tracker=None,
 ):
     """Run routes in backfill, live, or both modes."""
 
@@ -962,6 +963,7 @@ async def run_all(
     sender = Sender(
         client,
         media_dir,
+        tracker,
     )
 
     runners = []
@@ -982,6 +984,9 @@ async def run_all(
         await runner.resolve()
 
         runners.append(runner)
+
+    if tracker is not None:
+        tracker.runners = runners  # the run's counters, read for the session summary
 
     if retry_failed:
 

@@ -1,5 +1,7 @@
 """Control the forwarder from Telegram through a bot (python run.py --bot)."""
 import asyncio
+import contextlib
+import io
 import logging
 import os
 from typing import Awaitable, Callable, Iterable, Optional, Union
@@ -13,18 +15,34 @@ HELP = """Forwarder controls
 /menu - buttons for everything below
 /new - start a new forward step by step
 /rules - edit the rules with buttons
-/status - progress and current job
 /run [backfill|live|both] [dry] - start forwarding
 /queue [dry] - scan all media, then download and upload in order
 /retry - retry failed items
 /stop - stop the current job
+Progress and sessions
+/progress - every file downloading or uploading now
+/sessions - recent runs with their ids
+/session <id> - details of one run
+/resume <id> - continue a run where it stopped
+/status - totals, checkpoints, failed counts
+Tools
+/chats [text] - list your chats with ids
+/topics <chat> - list a forum's topics
+/synctopics [source destination] - create missing forum topics
+/whoami - the logged-in account
+/verbose [on|off] - detailed logging
 /logs - last log lines
-/help - this message
 
 Only one job runs at a time. A stopped job continues where it left off when started again."""
 
 
-COMMANDS = {"start", "menu", "help", "new", "rules", "status", "logs", "stop", "run", "queue", "retry"}
+COMMANDS = {"start", "menu", "help", "new", "rules", "status", "logs", "stop", "run", "queue", "retry", "progress",
+            "sessions", "session", "resume", "chats", "topics", "synctopics", "whoami", "verbose", "login"}
+LOGIN_TEXT = ("Login cannot be done from the bot. Telegram blocks login codes that are sent through chats, and the "
+              "bot only starts after you are logged in. Run `python run.py --login` once on the machine (Docker: "
+              "`docker compose run --rm forwarder login`); the session is then saved. /whoami shows the account.")
+PROGRESS_ROWS = [[("🔄 Refresh", "progress"), ("⏹ Stop", "stop")], [("🗂 Sessions", "sessions"), ("🏠 Menu", "menu")]]
+
 
 
 def parse_admin_ids(value: Optional[str]) -> set:
@@ -45,18 +63,106 @@ def log_tail(path: str = "resources/smartforward.log", lines: int = 15, limit: i
     return text[-limit:] or "No log yet."
 
 
+async def _capture(fn, *args) -> str:
+    """Run one of the CLI's own printing functions and return what it printed."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        await fn(*args)
+    return buf.getvalue().strip() or "(nothing)"
+
+
+class BotApi:
+    """Everything the CLI offers, as functions the bot can call. It reuses the CLI code, so both behave alike."""
+
+    def __init__(self, client, db_path: str, config_path: str = ""):
+        self.client, self.db_path, self.config_path = client, db_path, config_path
+
+    def progress(self) -> str:
+        from source.smartforward import cli
+        return cli.progress_report(self.db_path)
+
+    def _with_store(self, make):
+        from source.smartforward.store import Store
+        if not os.path.exists(self.db_path):
+            return None
+        store = Store(self.db_path)
+        try:
+            return make(store)
+        finally:
+            store.close()
+
+    def sessions(self):
+        """(text, [(button label, session id)])"""
+        from source.smartforward import progress
+
+        def make(store):
+            rows = store.list_sessions(8)
+            buttons = [(f"{progress.effective_status(r)} · {r['id']} · {r['label'][:24]}", r["id"]) for r in rows]
+            return progress.sessions_text(store), buttons
+
+        return self._with_store(make) or ("No sessions yet. Every run creates one.", [])
+
+    def session(self, ident: str):
+        """(text, resumable id or None)"""
+        from source.smartforward import progress
+
+        def make(store):
+            try:
+                row = store.find_session(ident)
+            except ValueError as e:
+                return str(e), None
+            if row is None:
+                return f"No session '{ident}'.", None
+            ok = progress.effective_status(row) != "running"
+            return progress.session_text(store, row["id"]), row["id"] if ok else None
+
+        return self._with_store(make) or ("No sessions yet.", None)
+
+    def resolve(self, ident: str):
+        """(session id, error message)"""
+        text, sid = self.session(ident) if ident else ("Usage: /resume <session id>", None)
+        return (sid, "") if sid else (None, text if "still" not in text else "That session is still running.")
+
+    async def chats(self, query: str = "") -> str:
+        from source.smartforward import cli
+        lines = (await _capture(cli.list_chats, self.client)).split("\n")
+        if query:
+            lines = [l for l in lines if query.lower() in l.lower()]
+        more = f"\n… and {len(lines) - 50} more. Add text to narrow it down." if len(lines) > 50 else ""
+        return "\n".join(lines[:50]) + more if lines else "No chats match."
+
+    async def topics(self, chat: str) -> str:
+        from source.smartforward import cli
+        return await _capture(cli.list_topics, self.client, chat)
+
+    async def sync(self, src, dst) -> str:
+        from source.smartforward import cli
+        return await _capture(cli.sync_topics, self.client, src, dst)
+
+    async def whoami(self) -> str:
+        me = await self.client.get_me()
+        return f"Logged in as {me.first_name or ''} (@{me.username or '-'})"
+
+    def verbose(self, on: Optional[bool]) -> str:
+        logger = logging.getLogger("smartforward")
+        if on is not None:
+            logger.setLevel(logging.DEBUG if on else logging.INFO)
+        return f"Detailed logging is {'on' if logger.level == logging.DEBUG else 'off'}."
+
+
 class Controller:
     """Chat commands -> jobs. Telegram-free so it can be tested."""
 
     def __init__(self, admin_ids: Iterable[int], job: Callable[..., Awaitable],
                  status_text: Callable[[], str], notify: Callable[[str], Awaitable] = None,
                  logs: Callable[[], str] = log_tail, wizard: Optional[Wizard] = None,
-                 editor: Optional[RulesEditor] = None):
+                 editor: Optional[RulesEditor] = None, api=None):
         self.admin_ids = set(admin_ids)
         self.job, self.status_text, self.logs = job, status_text, logs
         self.notify = notify or self._silent
         self.wizard = wizard
         self.editor = editor
+        self.api = api
         self.task: Optional[asyncio.Task] = None
         self.label = ""
 
@@ -67,6 +173,35 @@ class Controller:
     @property
     def running(self) -> bool:
         return self.task is not None and not self.task.done()
+
+    def _progress_screen(self) -> Screen:
+        return Screen(self.api.progress() if self.api else "Not available.", PROGRESS_ROWS)
+
+    def _sessions_screen(self) -> Screen:
+        if not self.api:
+            return Screen("Not available.", MENU_ROWS)
+        text, buttons = self.api.sessions()
+        return Screen(text + ("\n\nPress one for details or to resume it." if buttons else ""),
+                      [[(label[:60], f"s:{sid}")] for label, sid in buttons] + [[("🏠 Menu", "menu")]])
+
+    def _session_screen(self, ident: str) -> Screen:
+        if not self.api:
+            return Screen("Not available.", MENU_ROWS)
+        text, sid = self.api.session(ident)
+        rows = ([[("▶ Resume this session", f"sr:{sid}")]] if sid else []) + [[("🗂 Sessions", "sessions"), ("🏠 Menu", "menu")]]
+        return Screen(text, rows)
+
+    def _resume(self, ident: str) -> str:
+        if not self.api:
+            return "Not available."
+        sid, error = self.api.resolve(ident)
+        return self._launch(f"resume {sid}", session=sid) if sid else error
+
+    async def _safe(self, fn, *args) -> str:
+        try:
+            return await fn(*args)
+        except Exception as e:
+            return f"Failed: {type(e).__name__}: {e}"
 
     def _status(self) -> str:
         job = f"Running: {self.label}" if self.running else "No job running."
@@ -95,8 +230,23 @@ class Controller:
                 return await self.wizard.start(sender_id)
             screen, launch = await self.wizard.callback(sender_id, data[2:])
             if launch:
-                return Screen(self._launch(launch["label"], **launch["kwargs"]), MENU_ROWS)
+                if launch.get("action") == "sync":
+                    started = self._launch(launch["label"], _job=self.api.sync, **launch["args"]) if self.api \
+                        else "Not available."
+                else:
+                    started = self._launch(launch["label"], **launch["kwargs"])
+                return Screen(started, MENU_ROWS)
             return screen
+        if data == "sync":
+            return await self.wizard.start_sync(sender_id) if self.wizard else Screen("Not available.", MENU_ROWS)
+        if data == "progress":
+            return self._progress_screen()
+        if data == "sessions":
+            return self._sessions_screen()
+        if data.startswith("s:"):
+            return self._session_screen(data[2:])
+        if data.startswith("sr:"):
+            return Screen(self._resume(data[3:]), MENU_ROWS)
         if data == "status":
             return Screen(self._status(), MENU_ROWS)
         if data == "logs":
@@ -128,6 +278,32 @@ class Controller:
             return HELP
         if cmd in ("start", "menu"):
             return Screen("What do you want to do?", MENU_ROWS)
+        raw_args = words[1:]
+        if cmd == "progress":
+            return self._progress_screen()
+        if cmd == "sessions":
+            return self._sessions_screen()
+        if cmd == "session":
+            return self._session_screen(raw_args[0]) if raw_args else "Usage: /session <id>"
+        if cmd == "resume":
+            return self._resume(raw_args[0] if raw_args else "")
+        if cmd == "login":
+            return LOGIN_TEXT
+        if cmd in ("chats", "topics", "synctopics", "whoami", "verbose") and not self.api:
+            return "Not available."
+        if cmd == "chats":
+            return await self._safe(self.api.chats, " ".join(raw_args))
+        if cmd == "topics":
+            return await self._safe(self.api.topics, raw_args[0]) if raw_args else "Usage: /topics <chat id or @name>"
+        if cmd == "whoami":
+            return await self._safe(self.api.whoami)
+        if cmd == "verbose":
+            return self.api.verbose({"on": True, "off": False}.get(raw_args[0].lower()) if raw_args else None)
+        if cmd == "synctopics":
+            if len(raw_args) >= 2:
+                return self._launch(f"sync topics {raw_args[0]} -> {raw_args[1]}", _job=self.api.sync,
+                                    src=raw_args[0], dst=raw_args[1])
+            return await self.handle_callback(sender_id, "sync") if self.wizard else "Not available."
         if cmd == "rules":
             return await self.handle_callback(sender_id, "r:home") if self.editor else "Not available."
         if cmd == "new":
@@ -147,20 +323,20 @@ class Controller:
             return self._launch("retry failed", mode="backfill", retry_failed=True)
         return "Unknown command. Send /help."
 
-    def _launch(self, label: str, **kwargs) -> str:
+    def _launch(self, label: str, _job=None, **kwargs) -> str:
         if self.running:
             return f"Already running: {self.label}. Send /stop first."
         self.label = label
-        self.task = asyncio.create_task(self._run(label, kwargs))
+        self.task = asyncio.create_task(self._run(label, kwargs, _job))
         # a job stopped before it started never reaches the except block in _run
         self.task.add_done_callback(
             lambda t: asyncio.ensure_future(self.notify(f"Stopped: {label}")) if t.cancelled() else None)
         return f"Started: {label}"
 
-    async def _run(self, label: str, kwargs: dict):
+    async def _run(self, label: str, kwargs: dict, job=None):
         try:
-            runners = await self.job(**kwargs)
-            lines = [f"{r.cfg.name}: {r.stats}" for r in runners or []]
+            result = await (job or self.job)(**kwargs)
+            lines = [result] if isinstance(result, str) else [f"{r.cfg.name}: {r.stats}" for r in result or []]
             await self.notify(f"Finished: {label}\n" + "\n".join(lines))
         except asyncio.CancelledError:
             await self.notify(f"Stopped: {label}")
@@ -218,7 +394,9 @@ async def run_bot(client, config_path: str, run_job, status_text):
 
     wizard = Wizard(lambda: _list_chats(client), lambda chat_id: _list_topics(client, chat_id))
     editor = RulesEditor(config_path, lambda: _list_chats(client), lambda ref: _list_topics(client, ref))
-    ctrl = Controller(admins, lambda **kw: run_job(**kw), status_text, notify, wizard=wizard, editor=editor)
+    from source.smartforward.cli import DEFAULT_DB
+    api = BotApi(client, DEFAULT_DB, config_path)
+    ctrl = Controller(admins, lambda **kw: run_job(**kw), status_text, notify, wizard=wizard, editor=editor, api=api)
 
     def markup(screen):
         from telethon import Button
@@ -250,7 +428,9 @@ async def run_bot(client, config_path: str, run_job, status_text):
         await bot(SetBotCommandsRequest(scope=BotCommandScopeDefault(), lang_code="", commands=[
             BotCommand(c, d) for c, d in (
                 ("menu", "buttons for everything"), ("new", "start a new forward step by step"),
-                ("rules", "edit the rules with buttons"),
+                ("rules", "edit the rules with buttons"), ("progress", "files downloading and uploading now"),
+                ("sessions", "recent runs and their ids"), ("resume", "continue a run: /resume <id>"),
+                ("chats", "list your chats"), ("synctopics", "create missing forum topics"),
                 ("status", "progress and current job"), ("run", "start forwarding"),
                 ("queue", "scan, then download and upload in order"), ("retry", "retry failed items"),
                 ("stop", "stop the current job"), ("logs", "last log lines"), ("help", "list commands"))]))
