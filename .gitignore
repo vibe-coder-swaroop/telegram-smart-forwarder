@@ -1,32 +1,10 @@
-# Session files
-*.session*
-
-# Credentials
-source/resources/
-config.ini
-config.py
-
-# Cache files
-__pycache__/
-*.pyc
-
-# IDE-specific files
-.vscode/
-.idea/
-
-# System-specific files
-.DS_Store
-Thumbs.db
-/resources/
-
-# Docker
-.env
-data/
-
-resources/
-sessions/
-media/
-*.session
+/target/
+/data/
 *.db
-*.log
-.pytest_cache/
+*.db-shm
+*.db-wal
+.env
+credentials.json
+token.json
+*.session
+*.session-journal

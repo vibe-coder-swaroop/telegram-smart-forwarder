@@ -1,0 +1,13 @@
+[package]
+name = "tsf-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[[bin]]
+name = "tsf"
+path = "src/main.rs"
+[dependencies]
+anyhow = "1"
+clap.workspace = true
+tokio.workspace = true
+tsf-database = { path = "../database" }
