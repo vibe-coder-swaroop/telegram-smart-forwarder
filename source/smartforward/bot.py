@@ -2,11 +2,15 @@
 import asyncio
 import logging
 import os
-from typing import Awaitable, Callable, Iterable, Optional
+from typing import Awaitable, Callable, Iterable, Optional, Union
+
+from source.smartforward.wizard import MENU_ROWS, Screen, Wizard
 
 log = logging.getLogger("smartforward")
 
 HELP = """Forwarder controls
+/menu - buttons for everything below
+/new - start a new forward step by step
 /status - progress and current job
 /run [backfill|live|both] [dry] - start forwarding
 /queue [dry] - scan all media, then download and upload in order
@@ -41,10 +45,11 @@ class Controller:
 
     def __init__(self, admin_ids: Iterable[int], job: Callable[..., Awaitable],
                  status_text: Callable[[], str], notify: Callable[[str], Awaitable] = None,
-                 logs: Callable[[], str] = log_tail):
+                 logs: Callable[[], str] = log_tail, wizard: Optional[Wizard] = None):
         self.admin_ids = set(admin_ids)
         self.job, self.status_text, self.logs = job, status_text, logs
         self.notify = notify or self._silent
+        self.wizard = wizard
         self.task: Optional[asyncio.Task] = None
         self.label = ""
 
@@ -56,26 +61,65 @@ class Controller:
     def running(self) -> bool:
         return self.task is not None and not self.task.done()
 
-    async def handle(self, sender_id: int, text: str) -> Optional[str]:
-        """Return the reply, or None to stay silent (not an admin / not a command)."""
-        if sender_id not in self.admin_ids or not text.startswith("/"):
+    def _status(self) -> str:
+        job = f"Running: {self.label}" if self.running else "No job running."
+        return f"{job}\n\n{self.status_text()}"
+
+    def _stop(self) -> str:
+        if not self.running:
+            return "No job is running."
+        self.task.cancel()
+        return "Stopping. It continues from here next time you start it."
+
+    async def handle_callback(self, sender_id: int, data: str) -> Optional[Screen]:
+        """A button press. None for strangers."""
+        if sender_id not in self.admin_ids:
+            return None
+        if data.startswith("w:") or data == "new":
+            if not self.wizard:
+                return Screen("The step-by-step menu is not available.", MENU_ROWS)
+            if data == "new":
+                return await self.wizard.start(sender_id)
+            screen, launch = await self.wizard.callback(sender_id, data[2:])
+            if launch:
+                return Screen(self._launch(launch["label"], **launch["kwargs"]), MENU_ROWS)
+            return screen
+        if data == "status":
+            return Screen(self._status(), MENU_ROWS)
+        if data == "logs":
+            return Screen(self.logs(), MENU_ROWS)
+        if data == "stop":
+            return Screen(self._stop(), MENU_ROWS)
+        if data == "run":
+            return Screen(self._launch("run saved rules", mode="both"), MENU_ROWS)
+        if data == "retry":
+            return Screen(self._launch("retry failed", mode="backfill", retry_failed=True), MENU_ROWS)
+        return Screen("Unknown button.", MENU_ROWS)
+
+    async def handle(self, sender_id: int, text: str) -> Union[str, Screen, None]:
+        """Return the reply (text or a menu screen), or None to stay silent."""
+        if sender_id not in self.admin_ids:
+            return None
+        if not text.startswith("/"):
+            if self.wizard and self.wizard.searching(sender_id):
+                return await self.wizard.text(sender_id, text)
             return None
         words = text.split()
         cmd, args = words[0][1:].split("@")[0].lower(), [w.lower() for w in words[1:]]
         dry = "dry" in args
 
-        if cmd in ("start", "help"):
+        if cmd == "help":
             return HELP
+        if cmd in ("start", "menu"):
+            return Screen("What do you want to do?", MENU_ROWS)
+        if cmd == "new":
+            return await self.handle_callback(sender_id, "new") if self.wizard else "Not available."
         if cmd == "status":
-            job = f"Running: {self.label}" if self.running else "No job running."
-            return f"{job}\n\n{self.status_text()}"
+            return self._status()
         if cmd == "logs":
             return self.logs()
         if cmd == "stop":
-            if not self.running:
-                return "No job is running."
-            self.task.cancel()
-            return "Stopping. It continues from here next time you start it."
+            return self._stop()
         if cmd == "run":
             mode = next((a for a in args if a in ("backfill", "live", "both")), "both")
             return self._launch(f"run {mode}{' (dry run)' if dry else ''}", mode=mode, dry_run=dry)
@@ -112,6 +156,28 @@ class Controller:
             await asyncio.gather(self.task, return_exceptions=True)
 
 
+async def _list_chats(client) -> list:
+    out = []
+    async for d in client.iter_dialogs():
+        if d.is_user:
+            continue
+        e = d.entity
+        out.append({"id": d.id, "title": d.name or str(d.id), "forum": bool(getattr(e, "forum", False)),
+                    "kind": "channel" if d.is_channel and not d.is_group else "group",
+                    "protected": bool(getattr(e, "noforwards", False))})
+    return out
+
+
+async def _list_topics(client, chat_id: int) -> list:
+    from telethon import utils
+    from telethon.tl.functions.channels import GetForumTopicsRequest
+
+    entity = await client.get_entity(chat_id)
+    res = await client(GetForumTopicsRequest(channel=utils.get_input_channel(await client.get_input_entity(entity)),
+                                             q="", offset_date=None, offset_id=0, offset_topic=0, limit=100))
+    return [(t.id, getattr(t, "title", "") or str(t.id)) for t in res.topics]
+
+
 async def run_bot(client, config_path: str, run_job, status_text):
     """Connect the bot account and answer admin commands until stopped."""
     from telethon import TelegramClient, events
@@ -123,6 +189,7 @@ async def run_bot(client, config_path: str, run_job, status_text):
                          "comma separated) in .env first.")
     bot = TelegramClient(os.path.join(SESSION_FOLDER_PATH, "bot"), client.api_id, client.api_hash)
     await bot.start(bot_token=token)
+    bot.parse_mode = None  # chat names and log lines often contain _ and *
 
     async def notify(text: str):
         for admin in admins:
@@ -131,21 +198,39 @@ async def run_bot(client, config_path: str, run_job, status_text):
             except Exception as e:
                 log.warning("Could not message admin %s: %s", admin, e)
 
-    ctrl = Controller(admins, lambda **kw: run_job(**kw), status_text, notify)
+    wizard = Wizard(lambda: _list_chats(client), lambda chat_id: _list_topics(client, chat_id))
+    ctrl = Controller(admins, lambda **kw: run_job(**kw), status_text, notify, wizard=wizard)
+
+    def markup(screen):
+        from telethon import Button
+        return [[Button.inline(label, data.encode()) for label, data in row] for row in screen.rows] or None
 
     @bot.on(events.NewMessage(incoming=True))
     async def on_message(event):
         if not event.is_private:
             return
         reply = await ctrl.handle(event.sender_id, event.raw_text or "")
-        if reply:
+        if isinstance(reply, Screen):
+            await event.respond(reply.text[:4000], buttons=markup(reply))
+        elif reply:
             await event.reply(reply[:4000])
+
+    @bot.on(events.CallbackQuery)
+    async def on_button(event):
+        screen = await ctrl.handle_callback(event.sender_id, (event.data or b"").decode())
+        if screen is not None:
+            try:
+                await event.edit(screen.text[:4000], buttons=markup(screen))
+            except Exception as e:  # e.g. the message did not change
+                log.debug("Could not edit message: %s", e)
+        await event.answer()
 
     try:
         from telethon.tl.functions.bots import SetBotCommandsRequest
         from telethon.tl.types import BotCommand, BotCommandScopeDefault
         await bot(SetBotCommandsRequest(scope=BotCommandScopeDefault(), lang_code="", commands=[
             BotCommand(c, d) for c, d in (
+                ("menu", "buttons for everything"), ("new", "start a new forward step by step"),
                 ("status", "progress and current job"), ("run", "start forwarding"),
                 ("queue", "scan, then download and upload in order"), ("retry", "retry failed items"),
                 ("stop", "stop the current job"), ("logs", "last log lines"), ("help", "list commands"))]))

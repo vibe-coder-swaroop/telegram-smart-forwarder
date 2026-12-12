@@ -129,3 +129,15 @@ Before each download the app checks free disk space, and it never uploads a file
 | `/logs` | last log lines |
 
 Only the listed admin ids get answers, in private chat only. One job runs at a time, and you get a message when it finishes, stops or fails. If the token leaks, revoke it in @BotFather with `/revoke`.
+
+### Buttons and the "New forward" wizard
+
+Send `/menu` to the bot for buttons (New forward, Status, Logs, Run saved rules, Retry failed, Stop). **New forward** asks, one step at a time:
+
+1. the source group or channel (and its topic, or all topics)
+2. the destination group or channel (and its topic, or mirror the source topics, creating missing ones)
+3. how to send: Auto (copy directly, download and upload only if needed) or Re-upload (always download first)
+4. what to run: queue (scan first, then download and upload in order), backfill, backfill + live, or live only
+5. a summary with a dry-run switch, then Start
+
+Chats are listed from your logged-in account with pages and a search button. Chats with content protection are marked 🔒 and cannot be chosen as a source. A forward started this way does not change `rules.json`; every message goes to the topic you chose.

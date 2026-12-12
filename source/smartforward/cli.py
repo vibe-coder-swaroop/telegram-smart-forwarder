@@ -195,8 +195,8 @@ def show_status(config_path=DEFAULT_CONFIG, db_path=DEFAULT_DB, media_dir="media
 
 
 async def run_with_client(client, config_path=DEFAULT_CONFIG, mode="both", dry_run=False, retry_failed=False,
-                          queue=False):
-    app = cfgmod.load(config_path)
+                          queue=False, app=None):
+    app = app or cfgmod.load(config_path)
     store = Store(DEFAULT_DB)
     try:
         runners = await run_all(client, app, store, mode=mode, dry_run=dry_run, retry_failed=retry_failed,
