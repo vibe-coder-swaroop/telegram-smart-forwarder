@@ -31,14 +31,20 @@ impl JobState {
         matches!(
             (self, next),
             (Pending, Downloading | Cancelled)
-                | (Downloading, Downloaded | FailedRetryable | FailedPermanent | Cancelled)
+                | (
+                    Downloading,
+                    Downloaded | FailedRetryable | FailedPermanent | Cancelled
+                )
                 | (Downloaded, Verified | FailedRetryable)
                 | (Verified, DriveUploading | ReadyForTelegram | Delivered)
                 | (DriveUploading, DriveUploaded | FailedRetryable)
                 | (DriveUploaded, ReadyForTelegram | Delivered)
                 | (ReadyForTelegram, TelegramUploading | Delivered)
                 | (TelegramUploading, Delivered | FailedRetryable)
-                | (FailedRetryable, Downloading | DriveUploading | TelegramUploading | Cancelled)
+                | (
+                    FailedRetryable,
+                    Downloading | DriveUploading | TelegramUploading | Cancelled
+                )
         )
     }
 }
