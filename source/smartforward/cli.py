@@ -169,6 +169,27 @@ def _pick_credentials(phone):
     return creds[0]
 
 
+def show_status(config_path=DEFAULT_CONFIG, db_path=DEFAULT_DB, media_dir="media"):
+    """Print progress from the local database. Needs no Telegram login."""
+    if not os.path.exists(db_path):
+        print("Nothing recorded yet (no database).")
+        return
+    store = Store(db_path)
+    try:
+        print(f"Messages sent so far: {store.count_sent()}")
+        points = store.checkpoints()
+        for route_key, last_id in sorted(points.items()):
+            print(f"  checkpoint {last_id}  failed {store.count_failed(route_key):<3} {route_key}")
+        if not points:
+            print("  no checkpoints yet")
+        part = os.path.join(media_dir, "partial")
+        files = [f for f in os.listdir(part) if f.endswith(".part")] if os.path.isdir(part) else []
+        size = sum(os.path.getsize(os.path.join(part, f)) for f in files)
+        print(f"Partial downloads: {len(files)} ({size // 2**20} MB)" if files else "Partial downloads: none")
+    finally:
+        store.close()
+
+
 async def run_with_client(client, config_path=DEFAULT_CONFIG, mode="both", dry_run=False, retry_failed=False,
                           queue=False):
     app = cfgmod.load(config_path)
@@ -246,6 +267,7 @@ def main(argv=None):
     p.add_argument("--retry-failed", action="store_true", help="re-process items that failed earlier, then exit")
     p.add_argument("--queue", action="store_true",
                    help="scan all media first, then download and re-upload in source order")
+    p.add_argument("--status", action="store_true", help="show progress and failed counts, then exit")
     p.add_argument("--phone", help="which saved account to use (default: first / 'account' in rules.json)")
     p.add_argument("--login", action="store_true", help="log in interactively, save the session and exit")
     p.add_argument("--list-chats", action="store_true", help="print chat ids and exit")
@@ -258,6 +280,9 @@ def main(argv=None):
 )
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
+    if args.status:
+        show_status(args.config)
+        return
     setup_logging(args.verbose)
     import signal
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))  # docker stop => clean exit

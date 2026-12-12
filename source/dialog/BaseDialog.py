@@ -1,6 +1,5 @@
 from InquirerPy import inquirer
 from source.utils.Console import Terminal
-from rich.markup import render
 
 class BaseDialog:
     def __init__(self):

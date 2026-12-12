@@ -1,6 +1,8 @@
 """Parallel chunk transfers for large files (concurrent requests, not OS threads)."""
 import asyncio
 import os
+import shutil
+import time
 
 from telethon import helpers
 from telethon.tl import functions, types
@@ -35,6 +37,33 @@ async def _gather(coros):
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
+
+
+class NoRetry(Exception):
+    """A problem that retrying will not fix (for example a full disk)."""
+
+
+def check_space(folder: str, need: int, margin: int = 200 * 1024 * 1024) -> None:
+    os.makedirs(folder, exist_ok=True)
+    free = shutil.disk_usage(folder).free
+    if free < need + margin:
+        raise NoRetry(f"Not enough disk space in {folder}: need about {(need + margin) // 2**20} MB, "
+                      f"{free // 2**20} MB free. Free some space and run again.")
+
+
+def cleanup_partials(media_dir: str, days: int = 7) -> int:
+    """Remove partial downloads that have not been touched for a while."""
+    folder, removed = os.path.join(media_dir, "partial"), 0
+    cutoff = time.time() - days * 86400
+    try:
+        for name in os.listdir(folder):
+            p = os.path.join(folder, name)
+            if os.path.getmtime(p) < cutoff:
+                os.remove(p)
+                removed += 1
+    except OSError:
+        pass
+    return removed
 
 
 _active = set()  # documents with a partial file in use

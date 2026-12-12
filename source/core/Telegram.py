@@ -1,7 +1,6 @@
 import os
 import telethon
 from telethon.sync import TelegramClient
-from telethon.tl.types import InputPeerEmpty
 from source.utils.Console import Terminal
 
 from source.model.Chat import Chat

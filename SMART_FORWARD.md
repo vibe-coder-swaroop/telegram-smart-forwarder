@@ -27,7 +27,7 @@ you have joined (private channels and groups included) into forum topics of your
     python run.py --dry-run --mode backfill       # preview, sends nothing
     python run.py                                 # backfill, then live (Ctrl+C to stop)
 
-Other flags: --mode backfill|live|both, --retry-failed, --phone +123..., --config path.
+Other flags: --mode backfill|live|both, --retry-failed, --queue, --status, --phone +123..., --config path.
 Also available in the classic menu as option 8.
 
 ## Rules file
@@ -93,3 +93,21 @@ With `send_mode: "reupload"`, backfill downloads upcoming items while the curren
 ## Resume
 
 Run the same command again after a stop or crash. Files already posted are skipped, and a partly downloaded file over 10 MB continues from `media/partial/`. Uploads restart from the beginning. Delete `media/partial/` to discard partial files.
+
+## Status
+
+`python run.py --status` (Docker: `docker compose run --rm forwarder status`) shows messages sent, each route's checkpoint and failed count, and partial downloads. It reads the local database only and needs no login.
+
+## Settings
+
+| Setting | Where | Meaning | Default |
+|---|---|---|---|
+| `TRANSFER_WORKERS` | env | parallel chunks per large file | 4 |
+| `DOWNLOAD_WORKERS` / `UPLOAD_WORKERS` | env | override the above per direction | `TRANSFER_WORKERS` |
+| `QUEUE_SIZE` | env | files downloaded ahead (0 turns it off) | 2 |
+| `--queue` | flag | scan first, then download and re-upload in order | off |
+| `--status` | flag | show progress, then exit | off |
+
+In Docker, put the env values in `.env`; for queue mode set `command: ["run", "--queue"]` or run `docker compose run --rm forwarder run --queue`.
+
+Before each download the app checks free disk space, and it never uploads a file whose size differs from the original. Partial downloads untouched for 7 days are deleted.

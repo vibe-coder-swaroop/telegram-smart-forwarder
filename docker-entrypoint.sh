@@ -1,5 +1,5 @@
 #!/bin/sh
-# Commands:  run (default) | login | init | chats | topics <chat> | menu | any other command
+# Commands:  run (default) | login | status | init | chats | topics <chat> | menu | any other command
 set -e
 mkdir -p resources sessions media
 
@@ -9,6 +9,7 @@ cmd="${1:-run}"
 case "$cmd" in
   run)    exec python /app/run.py "$@" ;;
   login)  exec python /app/run.py --login "$@" ;;
+  status) exec python /app/run.py --status "$@" ;;
   chats)  exec python /app/run.py --list-chats "$@" ;;
   topics) exec python /app/run.py --list-topics "$@" ;;
   sync-topics) exec python /app/run.py --sync-topics "$@" ;;
