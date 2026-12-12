@@ -11,12 +11,18 @@ pub struct SourceMessage {
 
 #[async_trait]
 pub trait TelegramClient: Send + Sync {
-    async fn refresh_message(&self, chat_id: i64, message_id: i32) -> anyhow::Result<SourceMessage>;
+    async fn refresh_message(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+    ) -> anyhow::Result<SourceMessage>;
+
     async fn download_media(
         &self,
         message: &SourceMessage,
         destination: &std::path::Path,
     ) -> anyhow::Result<()>;
+
     async fn send_media(
         &self,
         chat_id: i64,
