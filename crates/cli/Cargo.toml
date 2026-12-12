@@ -7,7 +7,7 @@ license.workspace = true
 name = "tsf"
 path = "src/main.rs"
 [dependencies]
-anyhow = "1"
+anyhow.workspace = true
 clap.workspace = true
 tokio.workspace = true
 tsf-database = { path = "../database" }
