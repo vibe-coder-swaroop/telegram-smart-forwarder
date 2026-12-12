@@ -15,6 +15,8 @@ services:
       DOWNLOAD_WORKERS: ${DOWNLOAD_WORKERS:-}
       UPLOAD_WORKERS: ${UPLOAD_WORKERS:-}
       QUEUE_SIZE: ${QUEUE_SIZE:-}
+      BOT_TOKEN: ${BOT_TOKEN:-}
+      BOT_ADMIN_IDS: ${BOT_ADMIN_IDS:-}
     volumes:
       - ./data:/app/data             # rules.json, sessions, database, logs
     command: ["run"]                 # backfill, then live. Override: ["run", "--mode", "live"]

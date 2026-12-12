@@ -111,3 +111,21 @@ Run the same command again after a stop or crash. Files already posted are skipp
 In Docker, put the env values in `.env`; for queue mode set `command: ["run", "--queue"]` or run `docker compose run --rm forwarder run --queue`.
 
 Before each download the app checks free disk space, and it never uploads a file whose size differs from the original. Partial downloads untouched for 7 days are deleted.
+
+## Control from Telegram (bot)
+
+1. Create a bot with @BotFather and copy its token. Find your numeric id with @userinfobot.
+2. Put `BOT_TOKEN` and `BOT_ADMIN_IDS` (comma-separated ids) in `.env`.
+3. Run `python run.py --bot` (Docker: set `command: ["bot"]`, or `docker compose run --rm forwarder bot`). Log in once first with `--login`.
+4. Open the bot in Telegram and press Start.
+
+| Command | Does |
+|---|---|
+| `/status` | progress, failed counts, current job |
+| `/run [backfill\|live\|both] [dry]` | start forwarding |
+| `/queue [dry]` | scan all media, then download and upload in order |
+| `/retry` | retry failed items |
+| `/stop` | stop the current job (it resumes next time) |
+| `/logs` | last log lines |
+
+Only the listed admin ids get answers, in private chat only. One job runs at a time, and you get a message when it finishes, stops or fails. If the token leaks, revoke it in @BotFather with `/revoke`.

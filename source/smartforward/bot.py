@@ -1,0 +1,161 @@
+"""Control the forwarder from Telegram through a bot (python run.py --bot)."""
+import asyncio
+import logging
+import os
+from typing import Awaitable, Callable, Iterable, Optional
+
+log = logging.getLogger("smartforward")
+
+HELP = """Forwarder controls
+/status - progress and current job
+/run [backfill|live|both] [dry] - start forwarding
+/queue [dry] - scan all media, then download and upload in order
+/retry - retry failed items
+/stop - stop the current job
+/logs - last log lines
+/help - this message
+
+Only one job runs at a time. A stopped job continues where it left off when started again."""
+
+
+def parse_admin_ids(value: Optional[str]) -> set:
+    ids = set()
+    for part in (value or "").replace(";", ",").split(","):
+        part = part.strip()
+        if part.lstrip("-").isdigit():
+            ids.add(int(part))
+    return ids
+
+
+def log_tail(path: str = "resources/smartforward.log", lines: int = 15, limit: int = 3500) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = "".join(f.readlines()[-lines:])
+    except OSError:
+        return "No log yet."
+    return text[-limit:] or "No log yet."
+
+
+class Controller:
+    """Chat commands -> jobs. Telegram-free so it can be tested."""
+
+    def __init__(self, admin_ids: Iterable[int], job: Callable[..., Awaitable],
+                 status_text: Callable[[], str], notify: Callable[[str], Awaitable] = None,
+                 logs: Callable[[], str] = log_tail):
+        self.admin_ids = set(admin_ids)
+        self.job, self.status_text, self.logs = job, status_text, logs
+        self.notify = notify or self._silent
+        self.task: Optional[asyncio.Task] = None
+        self.label = ""
+
+    @staticmethod
+    async def _silent(text: str):
+        pass
+
+    @property
+    def running(self) -> bool:
+        return self.task is not None and not self.task.done()
+
+    async def handle(self, sender_id: int, text: str) -> Optional[str]:
+        """Return the reply, or None to stay silent (not an admin / not a command)."""
+        if sender_id not in self.admin_ids or not text.startswith("/"):
+            return None
+        words = text.split()
+        cmd, args = words[0][1:].split("@")[0].lower(), [w.lower() for w in words[1:]]
+        dry = "dry" in args
+
+        if cmd in ("start", "help"):
+            return HELP
+        if cmd == "status":
+            job = f"Running: {self.label}" if self.running else "No job running."
+            return f"{job}\n\n{self.status_text()}"
+        if cmd == "logs":
+            return self.logs()
+        if cmd == "stop":
+            if not self.running:
+                return "No job is running."
+            self.task.cancel()
+            return "Stopping. It continues from here next time you start it."
+        if cmd == "run":
+            mode = next((a for a in args if a in ("backfill", "live", "both")), "both")
+            return self._launch(f"run {mode}{' (dry run)' if dry else ''}", mode=mode, dry_run=dry)
+        if cmd == "queue":
+            return self._launch(f"queue{' (dry run)' if dry else ''}", mode="backfill", dry_run=dry, queue=True)
+        if cmd == "retry":
+            return self._launch("retry failed", mode="backfill", retry_failed=True)
+        return "Unknown command. Send /help."
+
+    def _launch(self, label: str, **kwargs) -> str:
+        if self.running:
+            return f"Already running: {self.label}. Send /stop first."
+        self.label = label
+        self.task = asyncio.create_task(self._run(label, kwargs))
+        # a job stopped before it started never reaches the except block in _run
+        self.task.add_done_callback(
+            lambda t: asyncio.ensure_future(self.notify(f"Stopped: {label}")) if t.cancelled() else None)
+        return f"Started: {label}"
+
+    async def _run(self, label: str, kwargs: dict):
+        try:
+            runners = await self.job(**kwargs)
+            lines = [f"{r.cfg.name}: {r.stats}" for r in runners or []]
+            await self.notify(f"Finished: {label}\n" + "\n".join(lines))
+        except asyncio.CancelledError:
+            await self.notify(f"Stopped: {label}")
+        except Exception as e:  # tell the admin instead of dying silently
+            log.exception("Bot job failed")
+            await self.notify(f"Failed: {label}\n{type(e).__name__}: {e}")
+
+    async def shutdown(self):
+        if self.running:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+
+
+async def run_bot(client, config_path: str, run_job, status_text):
+    """Connect the bot account and answer admin commands until stopped."""
+    from telethon import TelegramClient, events
+    from source.utils.Constants import SESSION_FOLDER_PATH
+
+    token, admins = os.getenv("BOT_TOKEN"), parse_admin_ids(os.getenv("BOT_ADMIN_IDS"))
+    if not token or not admins:
+        raise SystemExit("Set BOT_TOKEN (from @BotFather) and BOT_ADMIN_IDS (your numeric Telegram id, "
+                         "comma separated) in .env first.")
+    bot = TelegramClient(os.path.join(SESSION_FOLDER_PATH, "bot"), client.api_id, client.api_hash)
+    await bot.start(bot_token=token)
+
+    async def notify(text: str):
+        for admin in admins:
+            try:
+                await bot.send_message(admin, text[:4000])
+            except Exception as e:
+                log.warning("Could not message admin %s: %s", admin, e)
+
+    ctrl = Controller(admins, lambda **kw: run_job(**kw), status_text, notify)
+
+    @bot.on(events.NewMessage(incoming=True))
+    async def on_message(event):
+        if not event.is_private:
+            return
+        reply = await ctrl.handle(event.sender_id, event.raw_text or "")
+        if reply:
+            await event.reply(reply[:4000])
+
+    try:
+        from telethon.tl.functions.bots import SetBotCommandsRequest
+        from telethon.tl.types import BotCommand, BotCommandScopeDefault
+        await bot(SetBotCommandsRequest(scope=BotCommandScopeDefault(), lang_code="", commands=[
+            BotCommand(c, d) for c, d in (
+                ("status", "progress and current job"), ("run", "start forwarding"),
+                ("queue", "scan, then download and upload in order"), ("retry", "retry failed items"),
+                ("stop", "stop the current job"), ("logs", "last log lines"), ("help", "list commands"))]))
+    except Exception as e:  # the menu is optional
+        log.debug("Could not set bot commands: %s", e)
+
+    log.info("Bot online. Admins: %s", sorted(admins))
+    await notify("Bot online. Send /help.")
+    try:
+        await bot.run_until_disconnected()
+    finally:
+        await ctrl.shutdown()
+        await bot.disconnect()

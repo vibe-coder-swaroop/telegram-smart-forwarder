@@ -169,25 +169,29 @@ def _pick_credentials(phone):
     return creds[0]
 
 
-def show_status(config_path=DEFAULT_CONFIG, db_path=DEFAULT_DB, media_dir="media"):
-    """Print progress from the local database. Needs no Telegram login."""
+def status_text(db_path=DEFAULT_DB, media_dir="media") -> str:
+    """Progress from the local database. Needs no Telegram login."""
     if not os.path.exists(db_path):
-        print("Nothing recorded yet (no database).")
-        return
+        return "Nothing recorded yet (no database)."
     store = Store(db_path)
     try:
-        print(f"Messages sent so far: {store.count_sent()}")
+        out = [f"Messages sent so far: {store.count_sent()}"]
         points = store.checkpoints()
         for route_key, last_id in sorted(points.items()):
-            print(f"  checkpoint {last_id}  failed {store.count_failed(route_key):<3} {route_key}")
+            out.append(f"  checkpoint {last_id}  failed {store.count_failed(route_key):<3} {route_key}")
         if not points:
-            print("  no checkpoints yet")
+            out.append("  no checkpoints yet")
         part = os.path.join(media_dir, "partial")
         files = [f for f in os.listdir(part) if f.endswith(".part")] if os.path.isdir(part) else []
         size = sum(os.path.getsize(os.path.join(part, f)) for f in files)
-        print(f"Partial downloads: {len(files)} ({size // 2**20} MB)" if files else "Partial downloads: none")
+        out.append(f"Partial downloads: {len(files)} ({size // 2**20} MB)" if files else "Partial downloads: none")
+        return "\n".join(out)
     finally:
         store.close()
+
+
+def show_status(config_path=DEFAULT_CONFIG, db_path=DEFAULT_DB, media_dir="media"):
+    print(status_text(db_path, media_dir))
 
 
 async def run_with_client(client, config_path=DEFAULT_CONFIG, mode="both", dry_run=False, retry_failed=False,
@@ -199,6 +203,7 @@ async def run_with_client(client, config_path=DEFAULT_CONFIG, mode="both", dry_r
                                 queue=queue)
         for r in runners:
             logging.getLogger("smartforward").info("[%s] summary: %s", r.cfg.name, r.stats)
+        return runners
     finally:
         store.close()
 
@@ -250,6 +255,13 @@ async def _amain(args):
             await list_chats(client)
         elif args.list_topics:
             await list_topics(client, args.list_topics)
+        elif args.bot:
+            from source.smartforward.bot import run_bot
+
+            def job(**kw):
+                return run_with_client(client, args.config, **kw)
+
+            await run_bot(client, args.config, job, status_text)
         elif args.sync_topics:
             source_chat, destination_chat = args.sync_topics
             await sync_topics(client, source_chat, destination_chat)
@@ -267,6 +279,7 @@ def main(argv=None):
     p.add_argument("--retry-failed", action="store_true", help="re-process items that failed earlier, then exit")
     p.add_argument("--queue", action="store_true",
                    help="scan all media first, then download and re-upload in source order")
+    p.add_argument("--bot", action="store_true", help="control the forwarder from Telegram (needs BOT_TOKEN)")
     p.add_argument("--status", action="store_true", help="show progress and failed counts, then exit")
     p.add_argument("--phone", help="which saved account to use (default: first / 'account' in rules.json)")
     p.add_argument("--login", action="store_true", help="log in interactively, save the session and exit")
