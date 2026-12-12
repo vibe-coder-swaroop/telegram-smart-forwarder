@@ -1,0 +1,11 @@
+[package]
+name = "tsf-transfer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[dependencies]
+tsf-core = { path = "../core" }
+tsf-storage = { path = "../storage" }
+tsf-telegram = { path = "../telegram" }
+tsf-gdrive = { path = "../gdrive" }
+thiserror.workspace = true

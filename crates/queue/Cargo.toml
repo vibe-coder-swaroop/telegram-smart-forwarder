@@ -1,0 +1,8 @@
+[package]
+name = "tsf-queue"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[dependencies]
+tsf-core = { path = "../core" }
+thiserror.workspace = true

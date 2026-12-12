@@ -1,0 +1,9 @@
+[package]
+name = "tsf-gdrive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
