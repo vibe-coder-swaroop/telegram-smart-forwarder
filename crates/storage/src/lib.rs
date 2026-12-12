@@ -5,7 +5,7 @@
 //! their partial file in place for explicit recovery; this module never
 //! performs automatic cleanup.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::{
@@ -166,7 +166,9 @@ async fn hash_file(path: &Path) -> Result<(u64, String)> {
             break;
         }
         hasher.update(&buffer[..count]);
-        size = size.checked_add(count as u64).context("file size overflow")?;
+        size = size
+            .checked_add(count as u64)
+            .context("file size overflow")?;
     }
     Ok((size, hex::encode(hasher.finalize())))
 }
@@ -189,7 +191,12 @@ mod tests {
         let bytes = b"telegram media payload";
         let digest = hex::encode(Sha256::digest(bytes));
         let stored = spool
-            .store(id, BufReader::new(&bytes[..]), Some(bytes.len() as u64), Some(&digest))
+            .store(
+                id,
+                BufReader::new(&bytes[..]),
+                Some(bytes.len() as u64),
+                Some(&digest),
+            )
             .await
             .unwrap();
 
@@ -219,7 +226,12 @@ mod tests {
         let id = Uuid::new_v4();
         fs::write(spool.partial_path(id), b"keep me").await.unwrap();
 
-        assert!(spool.store(id, BufReader::new(&b"new"[..]), None, None).await.is_err());
+        assert!(
+            spool
+                .store(id, BufReader::new(&b"new"[..]), None, None)
+                .await
+                .is_err()
+        );
         assert_eq!(fs::read(spool.partial_path(id)).await.unwrap(), b"keep me");
         fs::remove_dir_all(dir).await.unwrap();
     }
@@ -229,7 +241,9 @@ mod tests {
         let (spool, dir) = test_spool().await;
         let id = Uuid::new_v4();
         fs::write(spool.partial_path(id), b"partial").await.unwrap();
-        fs::write(spool.root.join("unrelated.txt"), b"leave alone").await.unwrap();
+        fs::write(spool.root.join("unrelated.txt"), b"leave alone")
+            .await
+            .unwrap();
 
         let partials = spool.list_partials().await.unwrap();
         assert_eq!(partials, vec![spool.partial_path(id)]);
