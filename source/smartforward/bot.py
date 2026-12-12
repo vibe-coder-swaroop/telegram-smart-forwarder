@@ -4,6 +4,7 @@ import logging
 import os
 from typing import Awaitable, Callable, Iterable, Optional, Union
 
+from source.smartforward.rules_editor import RulesEditor
 from source.smartforward.wizard import MENU_ROWS, Screen, Wizard
 
 log = logging.getLogger("smartforward")
@@ -11,6 +12,7 @@ log = logging.getLogger("smartforward")
 HELP = """Forwarder controls
 /menu - buttons for everything below
 /new - start a new forward step by step
+/rules - edit the rules with buttons
 /status - progress and current job
 /run [backfill|live|both] [dry] - start forwarding
 /queue [dry] - scan all media, then download and upload in order
@@ -20,6 +22,9 @@ HELP = """Forwarder controls
 /help - this message
 
 Only one job runs at a time. A stopped job continues where it left off when started again."""
+
+
+COMMANDS = {"start", "menu", "help", "new", "rules", "status", "logs", "stop", "run", "queue", "retry"}
 
 
 def parse_admin_ids(value: Optional[str]) -> set:
@@ -45,11 +50,13 @@ class Controller:
 
     def __init__(self, admin_ids: Iterable[int], job: Callable[..., Awaitable],
                  status_text: Callable[[], str], notify: Callable[[str], Awaitable] = None,
-                 logs: Callable[[], str] = log_tail, wizard: Optional[Wizard] = None):
+                 logs: Callable[[], str] = log_tail, wizard: Optional[Wizard] = None,
+                 editor: Optional[RulesEditor] = None):
         self.admin_ids = set(admin_ids)
         self.job, self.status_text, self.logs = job, status_text, logs
         self.notify = notify or self._silent
         self.wizard = wizard
+        self.editor = editor
         self.task: Optional[asyncio.Task] = None
         self.label = ""
 
@@ -75,6 +82,12 @@ class Controller:
         """A button press. None for strangers."""
         if sender_id not in self.admin_ids:
             return None
+        if data == "menu":
+            return Screen("What do you want to do?", MENU_ROWS)
+        if data.startswith("r:"):
+            if not self.editor:
+                return Screen("The rules editor is not available.", MENU_ROWS)
+            return await self.editor.callback(sender_id, data[2:])
         if data.startswith("w:") or data == "new":
             if not self.wizard:
                 return Screen("The step-by-step menu is not available.", MENU_ROWS)
@@ -100,6 +113,9 @@ class Controller:
         """Return the reply (text or a menu screen), or None to stay silent."""
         if sender_id not in self.admin_ids:
             return None
+        command = text.split()[0][1:].split("@")[0].lower() if text.startswith("/") and text.split() else ""
+        if self.editor and self.editor.prompting(sender_id) and command not in COMMANDS:
+            return await self.editor.text(sender_id, text)  # a value typed for a setting
         if not text.startswith("/"):
             if self.wizard and self.wizard.searching(sender_id):
                 return await self.wizard.text(sender_id, text)
@@ -112,6 +128,8 @@ class Controller:
             return HELP
         if cmd in ("start", "menu"):
             return Screen("What do you want to do?", MENU_ROWS)
+        if cmd == "rules":
+            return await self.handle_callback(sender_id, "r:home") if self.editor else "Not available."
         if cmd == "new":
             return await self.handle_callback(sender_id, "new") if self.wizard else "Not available."
         if cmd == "status":
@@ -199,7 +217,8 @@ async def run_bot(client, config_path: str, run_job, status_text):
                 log.warning("Could not message admin %s: %s", admin, e)
 
     wizard = Wizard(lambda: _list_chats(client), lambda chat_id: _list_topics(client, chat_id))
-    ctrl = Controller(admins, lambda **kw: run_job(**kw), status_text, notify, wizard=wizard)
+    editor = RulesEditor(config_path, lambda: _list_chats(client), lambda ref: _list_topics(client, ref))
+    ctrl = Controller(admins, lambda **kw: run_job(**kw), status_text, notify, wizard=wizard, editor=editor)
 
     def markup(screen):
         from telethon import Button
@@ -231,6 +250,7 @@ async def run_bot(client, config_path: str, run_job, status_text):
         await bot(SetBotCommandsRequest(scope=BotCommandScopeDefault(), lang_code="", commands=[
             BotCommand(c, d) for c, d in (
                 ("menu", "buttons for everything"), ("new", "start a new forward step by step"),
+                ("rules", "edit the rules with buttons"),
                 ("status", "progress and current job"), ("run", "start forwarding"),
                 ("queue", "scan, then download and upload in order"), ("retry", "retry failed items"),
                 ("stop", "stop the current job"), ("logs", "last log lines"), ("help", "list commands"))]))
