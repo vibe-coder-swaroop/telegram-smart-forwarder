@@ -1,5 +1,6 @@
 """SQLite state: what was sent (dedup + reply mapping), resume checkpoints, failures."""
 import json
+import secrets
 import sqlite3
 import time
 from typing import List, Optional, Tuple
@@ -18,6 +19,14 @@ class Store:
         CREATE TABLE IF NOT EXISTS checkpoints(route_key TEXT PRIMARY KEY, last_id INTEGER);
         CREATE TABLE IF NOT EXISTS failed(
             id INTEGER PRIMARY KEY AUTOINCREMENT, route_key TEXT, msg_ids TEXT, error TEXT, at REAL);
+        CREATE TABLE IF NOT EXISTS sessions(
+            id TEXT PRIMARY KEY, label TEXT, status TEXT, mode TEXT, dry_run INTEGER, queue INTEGER,
+            retry_failed INTEGER, config TEXT, started REAL, updated REAL, ended REAL, runs INTEGER DEFAULT 1,
+            sent INTEGER DEFAULT 0, failed INTEGER DEFAULT 0, skipped INTEGER DEFAULT 0, error TEXT);
+        CREATE TABLE IF NOT EXISTS transfers(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT, msg_id INTEGER, name TEXT, direction TEXT,
+            total INTEGER, done INTEGER, state TEXT, attempt INTEGER, started REAL, updated REAL, finished REAL,
+            error TEXT);
         """)
         self.db.commit()
 
@@ -76,6 +85,88 @@ class Store:
 
     def count_failed(self, route_key: str) -> int:
         return self.db.execute("SELECT COUNT(*) FROM failed WHERE route_key=?", (route_key,)).fetchone()[0]
+
+    # -- sessions: every run has an id and can be resumed -----------------------------
+    SESSION_FIELDS = {"label", "status", "mode", "dry_run", "queue", "retry_failed", "config", "updated", "ended",
+                      "runs", "sent", "failed", "skipped", "error"}
+
+    def _rows(self, sql: str, args=()) -> list:
+        cur = self.db.execute(sql, args)
+        names = [c[0] for c in cur.description]
+        return [dict(zip(names, row)) for row in cur.fetchall()]
+
+    def new_session(self, label: str, mode: str, dry_run: bool, queue: bool, retry_failed: bool, config: str) -> str:
+        sid, now = secrets.token_hex(4), time.time()
+        self.db.execute("INSERT INTO sessions(id, label, status, mode, dry_run, queue, retry_failed, config, started, "
+                        "updated) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (sid, label, "running", mode, int(dry_run), int(queue), int(retry_failed), config, now, now))
+        self.db.commit()
+        return sid
+
+    def find_session(self, ident: str) -> Optional[dict]:
+        """By full id or a unique prefix. Raises ValueError when the prefix is ambiguous."""
+        ident = (ident or "").strip().lower()
+        if not ident:
+            return None
+        rows = self._rows("SELECT * FROM sessions WHERE id LIKE ? ORDER BY started DESC", (ident + "%",))
+        exact = [r for r in rows if r["id"] == ident]
+        if exact:
+            return exact[0]
+        if len(rows) > 1:
+            raise ValueError(f"'{ident}' matches {len(rows)} sessions; use more characters.")
+        return rows[0] if rows else None
+
+    def update_session(self, sid: str, **fields):
+        fields = {k: v for k, v in fields.items() if k in self.SESSION_FIELDS}
+        if fields:
+            self.db.execute(f"UPDATE sessions SET {', '.join(k + '=?' for k in fields)} WHERE id=?",
+                            (*fields.values(), sid))
+            self.db.commit()
+
+    def list_sessions(self, limit: int = 10) -> list:
+        return self._rows("SELECT * FROM sessions ORDER BY started DESC LIMIT ?", (limit,))
+
+    def mark_stale(self, max_age: float = 120) -> int:
+        """Sessions still 'running' with no sign of life belong to a process that died."""
+        cur = self.db.execute("UPDATE sessions SET status='interrupted' WHERE status='running' AND updated<?",
+                              (time.time() - max_age,))
+        self.db.execute("UPDATE transfers SET state='interrupted' WHERE state='running' AND updated<?",
+                        (time.time() - max_age,))
+        self.db.commit()
+        return cur.rowcount
+
+    # -- per-file transfers ------------------------------------------------------------
+    def add_transfer(self, session: str, msg_id, name: str, direction: str, total: int, attempt: int) -> int:
+        now = time.time()
+        cur = self.db.execute("INSERT INTO transfers(session, msg_id, name, direction, total, done, state, attempt, "
+                              "started, updated) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                              (session, msg_id, name[:200], direction, total, 0, "running", attempt, now, now))
+        self.db.commit()
+        return cur.lastrowid
+
+    def update_transfer(self, row_id: int, done: int, total: int, state: str = "running", error: str = ""):
+        now = time.time()
+        self.db.execute("UPDATE transfers SET done=?, total=?, state=?, error=?, updated=?, "
+                        "finished=CASE WHEN ?='running' THEN NULL ELSE ? END WHERE id=?",
+                        (done, total, state, error[:300], now, state, now, row_id))
+        self.db.commit()
+
+    def list_transfers(self, session: str, state: Optional[str] = None, limit: int = 20) -> list:
+        sql, args = "SELECT * FROM transfers WHERE session=?", [session]
+        if state:
+            sql, args = sql + " AND state=?", args + [state]
+        return self._rows(sql + " ORDER BY id DESC LIMIT ?", (*args, limit))
+
+    def transfer_totals(self, session: str) -> dict:
+        out = {"done": 0, "failed": 0, "running": 0, "down": 0, "up": 0}
+        for state, direction, count, size in self.db.execute(
+                "SELECT state, direction, COUNT(*), COALESCE(SUM(done), 0) FROM transfers WHERE session=? "
+                "GROUP BY state, direction", (session,)).fetchall():
+            if state in out:
+                out[state] += count
+            if state == "done":
+                out["down" if direction == "down" else "up"] += size
+        return out
 
     def close(self):
         self.db.close()

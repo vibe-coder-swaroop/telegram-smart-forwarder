@@ -16,6 +16,7 @@ except Exception:  # pragma: no cover
         seconds = 30
 
 from source.smartforward import transfer
+from source.smartforward.progress import Tracker
 
 log = logging.getLogger("smartforward")
 
@@ -48,29 +49,16 @@ def _as_list(x):
     return list(x) if isinstance(x, (list, tuple)) else [x]
 
 
-def _progress(label: str):
-    """Log transfer progress about every 10%."""
-    last = [-1]
-
-    def callback(done, total):
-        if total:
-            step = int(done * 10 / total)
-            if step != last[0]:
-                last[0] = step
-                log.info("%s: %d%%", label, step * 10)
-
-    return callback
-
-
 def _looks_restricted(e: Exception) -> bool:
     s = f"{type(e).__name__} {e}".lower()
     return any(w in s for w in ("forwards_restricted", "forwardsrestricted", "noforwards"))
 
 
 class Sender:
-    def __init__(self, client, media_dir: str = "media"):
+    def __init__(self, client, media_dir: str = "media", tracker: Optional[Tracker] = None):
         self.client = client
         self.media_dir = media_dir
+        self.tracker = tracker or Tracker()  # records every download and upload
         self._staged = {}  # id(message) -> file downloaded ahead of time
         transfer.cleanup_partials(media_dir)
 
@@ -129,17 +117,16 @@ class Sender:
         size = getattr(doc, "size", 0) or 0
         if size:
             transfer.check_space(self.media_dir, size)
-        if size > transfer.BIG:
-            info = getattr(m, "file", None)
-            name = os.path.basename(getattr(info, "name", None) or "") or f"{m.id}{getattr(info, 'ext', None) or ''}"
-            return await transfer.download(self.client, doc, os.path.join(folder, name), n,
-                                           _progress(f"download {m.id}"),
-                                           partial_dir=os.path.join(self.media_dir, "partial"))
-        path = await self.client.download_media(
-            m, file=folder + os.sep, progress_callback=_progress(f"download {m.id}"))
-        if path and size and os.path.getsize(path) != size:  # never upload a truncated file
-            raise IOError(f"download of message {m.id} is incomplete: {os.path.getsize(path)} of {size} bytes")
-        return path
+        info = getattr(m, "file", None)
+        name = os.path.basename(getattr(info, "name", None) or "") or f"{m.id}{getattr(info, 'ext', None) or ''}"
+        with self.tracker.transfer("down", name, size, m.id) as progress:
+            if size > transfer.BIG:
+                return await transfer.download(self.client, doc, os.path.join(folder, name), n, progress,
+                                               partial_dir=os.path.join(self.media_dir, "partial"))
+            path = await self.client.download_media(m, file=folder + os.sep, progress_callback=progress)
+            if path and size and os.path.getsize(path) != size:  # never upload a truncated file
+                raise IOError(f"download of message {m.id} is incomplete: {os.path.getsize(path)} of {size} bytes")
+            return path
 
     async def _reupload(self, msgs: list, dest, captions: List[str], reply_to, retries: int) -> List:
         work = os.path.join(self.media_dir, uuid.uuid4().hex)
@@ -161,15 +148,16 @@ class Sender:
             paths = await transfer._gather(fetch(i, m) for i, m in enumerate(msgs))
 
             if len(msgs) > 1:
-                res = await with_retry(lambda: self.client.send_file(
-                    dest, paths, caption=captions, reply_to=reply_to, supports_streaming=True,
-                    progress_callback=_progress("upload album")),
-                                       retries, "upload album")
-                return _as_list(res)
+                async def upload_album():
+                    size = sum(os.path.getsize(p) for p in paths if os.path.isfile(p))
+                    with self.tracker.transfer("up", f"album of {len(paths)} files", size, msgs[0].id) as progress:
+                        return await self.client.send_file(dest, paths, caption=captions, reply_to=reply_to,
+                                                           supports_streaming=True, progress_callback=progress)
+
+                return _as_list(await with_retry(upload_album, retries, "upload album"))
 
             m, path, caption = msgs[0], paths[0], captions[0]
-            kwargs = {"caption": caption, "reply_to": reply_to,
-                      "progress_callback": _progress(f"upload {m.id}")}
+            kwargs = {"caption": caption, "reply_to": reply_to}
             doc = getattr(m, "document", None)
             if getattr(m, "voice", None):
                 kwargs["voice_note"] = True
@@ -188,14 +176,17 @@ class Sender:
             elif doc is not None and not getattr(m, "sticker", None):
                 kwargs["force_document"] = True
             n = transfer.workers("UPLOAD_WORKERS")
-            if n > 1 and os.path.isfile(path) and os.path.getsize(path) > transfer.BIG:
-                if doc is not None:  # a pre-uploaded handle needs the original metadata
-                    kwargs["attributes"] = list(getattr(doc, "attributes", []) or [])
-                handle = await with_retry(lambda: transfer.upload(
-                    self.client, path, n, _progress(f"upload {m.id}")), retries, "upload parts")
-            else:
-                handle = path
-            res = await with_retry(lambda: self.client.send_file(dest, handle, **kwargs), retries, "send")
-            return _as_list(res)
+            size = os.path.getsize(path) if os.path.isfile(path) else 0
+
+            async def upload_and_send():
+                with self.tracker.transfer("up", os.path.basename(path), size, m.id) as progress:
+                    if n > 1 and size > transfer.BIG:
+                        if doc is not None:  # a pre-uploaded handle needs the original metadata
+                            kwargs["attributes"] = list(getattr(doc, "attributes", []) or [])
+                        handle = await transfer.upload(self.client, path, n, progress)
+                        return await self.client.send_file(dest, handle, **kwargs)
+                    return await self.client.send_file(dest, path, progress_callback=progress, **kwargs)
+
+            return _as_list(await with_retry(upload_and_send, retries, "upload"))
         finally:
             shutil.rmtree(work, ignore_errors=True)

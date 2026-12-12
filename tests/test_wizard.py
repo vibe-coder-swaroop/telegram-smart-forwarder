@@ -1,5 +1,6 @@
 import asyncio
 
+from source.smartforward import config as cfgmod
 from source.smartforward.bot import Controller
 from source.smartforward.wizard import Screen, Wizard
 
@@ -63,7 +64,7 @@ def test_full_flow_mirror_queue():
         assert "Started" in s.text
         await c.task
         kw = calls[0]
-        route = kw["app"].routes[0]
+        route = cfgmod.parse(kw["raw"]).routes[0]
         assert (kw["mode"], kw["queue"], kw["dry_run"]) == ("backfill", True, False)
         assert (route.source, route.destination) == (-200, -300)
         assert route.mirror_topics and route.send_mode == "reupload" and route.source_topic is None
@@ -83,7 +84,7 @@ def test_topic_to_topic_live_auto():
         s = await press(c, s, "New messages only")
         await press(c, s, "Start")
         await c.task
-        route = calls[0]["app"].routes[0]
+        route = cfgmod.parse(calls[0]["raw"]).routes[0]
         assert calls[0]["mode"] == "live" and route.source_topic == 5
         assert route.rules[0].topic == 9 and route.send_mode == "auto" and not route.mirror_topics
     asyncio.run(go())
@@ -100,7 +101,7 @@ def test_plain_chats_reupload_backfill():
         s = await press(c, s, "Backfill only")
         await press(c, s, "Start")
         await c.task
-        route = calls[0]["app"].routes[0]
+        route = cfgmod.parse(calls[0]["raw"]).routes[0]
         assert route.send_mode == "reupload" and route.rules[0].topic is None and calls[0]["queue"] is False
     asyncio.run(go())
 

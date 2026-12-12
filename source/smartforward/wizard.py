@@ -1,4 +1,5 @@
 """Button wizard for starting a forward from Telegram, with no JSON editing."""
+import copy
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Optional
 
@@ -10,8 +11,9 @@ BACK = ("⬅ Back", "w:back")
 MENU_ROWS = [
     [("➕ New forward", "new")],
     [("📊 Status", "status"), ("📜 Logs", "logs")],
+    [("📈 Progress", "progress"), ("🗂 Sessions", "sessions")],
     [("▶ Run saved rules", "run"), ("🔁 Retry failed", "retry")],
-    [("⚙ Edit rules", "r:home")],
+    [("⚙ Edit rules", "r:home"), ("🧵 Sync topics", "sync")],
     [("⏹ Stop", "stop")],
 ]
 PREFIX = {"src": "src", "src_topic": "st", "dst": "dst", "dst_topic": "dt", "send": "sm", "run": "ra"}
@@ -33,6 +35,7 @@ class Screen:
 
 @dataclass
 class State:
+    kind: str = "forward"  # or "sync": only copy forum topic names
     step: str = "src"
     history: list = field(default_factory=list)
     chats: list = field(default_factory=list)
@@ -71,6 +74,14 @@ class Wizard:
     async def start(self, sender: int) -> Screen:
         st = State(chats=await self.list_chats())
         self.states[sender] = st
+        return self._render(st)
+
+    async def start_sync(self, sender: int) -> Screen:
+        st = State(kind="sync", chats=[c for c in await self.list_chats() if c.get("forum")])
+        self.states[sender] = st
+        if not st.chats:
+            self.states.pop(sender)
+            return Screen("No forum groups found in your chats.", MENU_ROWS)
         return self._render(st)
 
     async def text(self, sender: int, text: str) -> Optional[Screen]:
@@ -132,6 +143,10 @@ class Wizard:
             chat = self._item(st, arg)
             if chat is None:
                 return
+            if st.kind == "sync":  # only topic names are read, never messages
+                st.src = chat
+                self._go(st, "dst")
+                return
             if chat.get("protected"):
                 st.note = "🔒 That chat has content protection on, so its content cannot be copied. Pick another."
                 return
@@ -149,6 +164,9 @@ class Wizard:
                 st.note = "Source and destination are the same chat. Pick a different destination."
                 return
             st.dst = chat
+            if st.kind == "sync":
+                self._go(st, "confirm")
+                return
             st.dst_topics = await self._topics(st, chat) if chat.get("forum") else []
             self._go(st, "dst_topic" if st.dst_topics else "send")
         elif kind == "dt":
@@ -171,14 +189,16 @@ class Wizard:
     def _render(self, st: State) -> Screen:
         note, st.note = (st.note + "\n\n") if st.note else "", ""
         if st.step == "src":
-            return self._list(st, note + "Where should it copy FROM? Pick a group or channel.",
-                              self._chat_items(st), search=True)
+            title = ("Which forum should the topic names be copied FROM?" if st.kind == "sync"
+                     else "Where should it copy FROM? Pick a group or channel.")
+            return self._list(st, note + title, self._chat_items(st), search=True)
         if st.step == "src_topic":
             extras = [[("All topics", "w:st:all")]]
             return self._list(st, note + f"Which topic of {st.src['title']}?", st.src_topics, extras=extras, topics=True)
         if st.step == "dst":
-            return self._list(st, note + "Where should it copy TO? Pick the destination group or channel.",
-                              self._chat_items(st), search=True)
+            title = ("Which forum should the missing topics be created IN?" if st.kind == "sync"
+                     else "Where should it copy TO? Pick the destination group or channel.")
+            return self._list(st, note + title, self._chat_items(st), search=True)
         if st.step == "dst_topic":
             extras = [[("No topic (General)", "w:dt:none")]]
             if st.src and st.src_topics and st.src_topic is None:
@@ -229,6 +249,10 @@ class Wizard:
         return f"{st.dst['title']} / {st.dst_topic[2]}"
 
     def _confirm(self, st: State, note: str = "") -> Screen:
+        if st.kind == "sync":
+            return Screen(f"{note}Create the missing topics\n\nFrom: {st.src['title']}\nIn: {st.dst['title']}\n\n"
+                          "Only topic names are copied. Existing topics and all messages are left alone.",
+                          [[("✅ Create topics", "w:go")], [BACK, CANCEL]])
         send = "Re-upload (queue always downloads first)" if st.run == "queue" else \
             ("Re-upload" if st.send_mode == "reupload" else "Auto")
         text = (f"{note}Ready to start\n\n"
@@ -242,6 +266,10 @@ class Wizard:
 
     # -- start -------------------------------------------------------------------
     def build_app(self, st: State):
+        return cfgmod.parse(self.build_raw(st))
+
+    def build_raw(self, st: State) -> dict:
+        """The rules.json content for this forward (saved in the session so it can be resumed)."""
         route = {
             "name": f"bot: {st.src['title']} -> {st.dst['title']}"[:80],
             "source": st.src["id"],
@@ -254,15 +282,20 @@ class Wizard:
         }
         if st.src_topic:
             route["source_topic"] = st.src_topic[0]
-        return cfgmod.parse({"routes": [route]})
+        return {"routes": [route]}
 
     def _launch(self, sender: int, st: State):
+        if st.kind == "sync":
+            self.states.pop(sender, None)
+            return Screen("Starting…", []), {"label": f"sync topics {st.src['title']} -> {st.dst['title']}",
+                                             "action": "sync", "args": {"src": st.src["id"], "dst": st.dst["id"]}}
         try:
-            app = self.build_app(st)
+            raw = self.build_raw(st)
+            cfgmod.parse(copy.deepcopy(raw))  # fail here, in the chat, rather than when the job starts
         except cfgmod.ConfigError as e:
             return Screen(f"Could not build that forward: {e}", MENU_ROWS), None
         self.states.pop(sender, None)
         mode = {"queue": "backfill", "backfill": "backfill", "both": "both", "live": "live"}[st.run]
         label = f"{st.src['title']} -> {st.dst['title']} ({st.run}{', dry run' if st.dry else ''})"
-        kwargs = {"app": app, "mode": mode, "dry_run": st.dry, "queue": st.run == "queue"}
+        kwargs = {"raw": raw, "mode": mode, "dry_run": st.dry, "queue": st.run == "queue"}
         return Screen("Starting…", []), {"label": label, "kwargs": kwargs}

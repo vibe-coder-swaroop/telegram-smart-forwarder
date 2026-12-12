@@ -153,3 +153,38 @@ Send `/rules` (or press **⚙ Edit rules** in `/menu`). Everything in `rules.jso
 - **Caption steps** (global, per route or per rule): add, reorder and edit replace, remove links/@usernames/#hashtags, remove lines, prepend, append, template and set-if-empty; max length and overflow.
 
 Save checks the whole file the same way the app does when it starts. If something is wrong you get the reason and the file stays untouched. A copy of the previous file is kept as `rules.json.bak`. A running job keeps its old rules; the next run uses the saved file. **👁 Show JSON** shows the current draft, and **↩ Discard changes** reloads the file.
+
+## Sessions, progress and resume
+
+Every run is a **session** with its own short id (for example `a1b2c3d4`). The session saves the rules it ran with (even a forward built in the bot), the mode and the flags, and records every file that was downloaded or uploaded: name, size, progress, speed, attempts and the error if it failed.
+
+```bash
+python run.py --sessions              # recent runs, newest first
+python run.py --session a1b2          # details of one run (an id prefix is enough)
+python run.py --progress              # what is downloading and uploading now (works while another process runs)
+python run.py --resume a1b2           # continue that run with its saved rules and settings
+```
+
+A session ends as `finished`, `stopped` (you stopped it), `failed`, or `interrupted` (the process died or was killed; this is detected from a missing heartbeat). Any of them can be resumed. Resuming continues the same session id: files already posted are skipped, and a partly downloaded file over 10 MB continues from `media/partial/`. It uses the rules saved in the session, not the current `rules.json`; to run with changed rules, start a normal new run. A session that is still running cannot be resumed.
+
+Docker: `docker compose run --rm forwarder sessions`, `session <id>`, `progress`, `resume <id>`.
+
+## Every CLI command in the bot
+
+| CLI | Bot |
+|---|---|
+| `run.py --mode ... [--dry-run]` | `/run [backfill\|live\|both] [dry]` |
+| `--queue` | `/queue [dry]` |
+| `--retry-failed` | `/retry` |
+| `--status` | `/status` |
+| `--progress` | `/progress` (with a Refresh button) |
+| `--sessions`, `--session ID` | `/sessions`, `/session <id>` |
+| `--resume ID` | `/resume <id>`, or Resume on a session's page |
+| `--list-chats` | `/chats [text]` |
+| `--list-topics CHAT` | `/topics <chat>` |
+| `--sync-topics SRC DST` | `/synctopics` (buttons) or `/synctopics <src> <dst>` |
+| `--login` (result check) | `/whoami` |
+| `-v` | `/verbose [on\|off]` |
+| editing `rules.json` | `/rules` |
+
+Not in the bot: `--login` itself. Telegram blocks login codes that are sent through chats, and the bot only starts once you are logged in, so log in once in a terminal. `--phone` and `--config` pick the account and rules file the bot was started with. In the bot, stop a job with `/stop` (or the Stop button); it ends as a `stopped` session you can resume.
