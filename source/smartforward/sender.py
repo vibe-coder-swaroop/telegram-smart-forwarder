@@ -2,8 +2,6 @@
 import asyncio
 import logging
 import os
-import shutil
-import uuid
 from typing import List, Optional
 
 try:  # telethon is a hard requirement of the project, but keep import errors readable
@@ -15,15 +13,29 @@ except Exception:  # pragma: no cover
     class SlowModeWaitError(Exception):
         seconds = 30
 
-from source.smartforward import transfer
+from source.smartforward import spool, transfer
 from source.smartforward.progress import Tracker
 
 log = logging.getLogger("smartforward")
 
 
-async def with_retry(factory, retries: int, what: str):
-    """Run an async call. FloodWait => sleep as told. Other errors => exponential backoff."""
-    attempt, floods = 0, 0
+class Unavailable(transfer.NoRetry):
+    """The message or its media is gone for good; retrying cannot help."""
+
+
+def _stale_reference(e: Exception) -> bool:
+    return "filereference" in type(e).__name__.lower() or "file_reference" in str(e).lower()
+
+
+def _connection_broken(e: Exception) -> bool:
+    text = f"{type(e).__name__} {e}".lower()
+    return any(w in text for w in ("wrong session id", "security error", "connectionerror"))
+
+
+async def with_retry(factory, retries: int, what: str, refresh=None):
+    """Run an async call. FloodWait => sleep as told. An expired Telegram file reference => fetch the message
+    again with `refresh` and retry. Other errors => exponential backoff."""
+    attempt, floods, refreshes = 0, 0, 0
     while True:
         try:
             return await factory()
@@ -37,6 +49,14 @@ async def with_retry(factory, retries: int, what: str):
         except (asyncio.CancelledError, transfer.NoRetry):
             raise
         except Exception as e:
+            if refresh is not None and _stale_reference(e) and refreshes < 3:
+                refreshes += 1
+                log.warning("%s: the Telegram file reference expired; fetching the message again (%d/3)",
+                            what, refreshes)
+                await refresh()
+                continue
+            if _connection_broken(e):
+                transfer.degrade(str(e))
             attempt += 1
             if attempt > retries:
                 raise
@@ -59,30 +79,52 @@ class Sender:
         self.client = client
         self.media_dir = media_dir
         self.tracker = tracker or Tracker()  # records every download and upload
-        self._staged = {}  # id(message) -> file downloaded ahead of time
-        transfer.cleanup_partials(media_dir)
+        self._fresh = set()  # spool folders downloaded by this process; older ones are checksummed before use
 
-    async def prefetch(self, msgs: list, retries: int) -> str:
-        """Download media before its turn to upload. Returns the temp folder."""
-        work = os.path.join(self.media_dir, uuid.uuid4().hex)
-        try:
-            for i, m in enumerate(msgs):
-                folder = os.path.join(work, str(i))
-                os.makedirs(folder, exist_ok=True)
-                p = await with_retry(lambda: self._download(m, folder), retries, f"download msg {m.id}")
-                if p:
-                    self._staged[id(m)] = p
-        except Exception as e:  # the upload stage tries again and records any failure
-            log.warning("Download ahead failed (%s: %s)", type(e).__name__, e)
-        except BaseException:
-            self.discard(msgs, work)
-            raise
-        return work
+    def _spool_dir(self, m) -> str:
+        return spool.folder_for(self.media_dir, getattr(m, "chat_id", None) or "chat", m.id)
 
-    def discard(self, msgs: list, work: str) -> None:
+    async def _refresh(self, m) -> None:
+        """Fetch the message again so its media has a fresh file reference (the same object is updated)."""
+        source = getattr(m, "input_chat", None) or getattr(m, "chat_id", None)
+        res = await self.client.get_messages(source, ids=m.id)
+        fresh = res[0] if isinstance(res, (list, tuple)) and res else (None if isinstance(res, (list, tuple)) else res)
+        if fresh is None or not getattr(fresh, "media", None):
+            raise Unavailable(f"Message {m.id} was deleted or no longer has media in the source chat")
+        m.__dict__.update(fresh.__dict__)
+
+    async def _spooled(self, m, retries: int) -> str:
+        """The downloaded file of a message: reuse a saved one, or download it into the spool."""
+        folder = self._spool_dir(m)
+        saved = await asyncio.to_thread(spool.find_complete, folder, folder not in self._fresh)
+        if saved:
+            log.info("Using the saved download of message %s", m.id)
+            return saved
+        spool.remove(folder)  # leftovers of an unfinished attempt
+        os.makedirs(folder, exist_ok=True)
+        path = await with_retry(lambda: self._download(m, folder), retries, f"download msg {m.id}",
+                                refresh=lambda: self._refresh(m))
+        if not path:
+            raise RuntimeError(f"download of message {m.id} returned nothing")
+        await asyncio.to_thread(spool.mark_complete, folder, path)
+        self._fresh.add(folder)
+        return path
+
+    async def prefetch(self, msgs: list, retries: int) -> None:
+        """Download media into the spool before its turn to upload."""
         for m in msgs:
-            self._staged.pop(id(m), None)
-        shutil.rmtree(work, ignore_errors=True)
+            try:
+                await self._spooled(m, retries)
+            except Exception as e:  # the upload stage tries again and records any failure
+                log.warning("Download ahead failed for message %s (%s: %s)", m.id, type(e).__name__, e)
+                return
+
+    def _forget(self, msgs: list) -> None:
+        """Telegram confirmed the upload: only now may the local copies go."""
+        for m in msgs:
+            folder = self._spool_dir(m)
+            spool.remove(folder)
+            self._fresh.discard(folder)
 
     async def send_text(self, dest, text: str, reply_to: Optional[int], retries: int) -> List:
         res = await with_retry(lambda: self.client.send_message(dest, text, reply_to=reply_to), retries, "send text")
@@ -129,64 +171,59 @@ class Sender:
             return path
 
     async def _reupload(self, msgs: list, dest, captions: List[str], reply_to, retries: int) -> List:
-        work = os.path.join(self.media_dir, uuid.uuid4().hex)
-        os.makedirs(work, exist_ok=True)
-        try:
-            limit = asyncio.Semaphore(3)  # album items downloaded at once
+        limit = asyncio.Semaphore(3)  # album items downloaded at once
 
-            async def fetch(i, m):
-                if id(m) in self._staged:
-                    return self._staged[id(m)]
-                async with limit:
-                    folder = os.path.join(work, str(i))  # separate folders: names may repeat
-                    os.makedirs(folder, exist_ok=True)
-                    p = await with_retry(lambda: self._download(m, folder), retries, f"download msg {m.id}")
-                    if not p:
-                        raise RuntimeError(f"download of message {m.id} returned nothing")
-                    return p
+        async def fetch(m):
+            async with limit:
+                return await self._spooled(m, retries)
 
-            paths = await transfer._gather(fetch(i, m) for i, m in enumerate(msgs))
+        paths = await transfer._gather(fetch(m) for m in msgs)
+        sent = await self._upload(msgs, paths, dest, captions, reply_to, retries)
+        if not sent or not all(getattr(s, "id", None) for s in sent):
+            raise RuntimeError("Telegram did not confirm the upload; the saved download is kept")
+        self._forget(msgs)
+        return sent
 
-            if len(msgs) > 1:
-                async def upload_album():
-                    size = sum(os.path.getsize(p) for p in paths if os.path.isfile(p))
-                    with self.tracker.transfer("up", f"album of {len(paths)} files", size, msgs[0].id) as progress:
-                        return await self.client.send_file(dest, paths, caption=captions, reply_to=reply_to,
-                                                           supports_streaming=True, progress_callback=progress)
+    async def _upload(self, msgs: list, paths: list, dest, captions: List[str], reply_to, retries: int) -> List:
+        if len(msgs) > 1:
+            async def upload_album():
+                size = sum(os.path.getsize(p) for p in paths if os.path.isfile(p))
+                with self.tracker.transfer("up", f"album of {len(paths)} files", size, msgs[0].id) as progress:
+                    return await self.client.send_file(dest, paths, caption=captions, reply_to=reply_to,
+                                                       supports_streaming=True, progress_callback=progress)
 
-                return _as_list(await with_retry(upload_album, retries, "upload album"))
+            return _as_list(await with_retry(upload_album, retries, "upload album"))
 
-            m, path, caption = msgs[0], paths[0], captions[0]
-            kwargs = {"caption": caption, "reply_to": reply_to}
-            doc = getattr(m, "document", None)
-            if getattr(m, "voice", None):
-                kwargs["voice_note"] = True
-            elif getattr(m, "video_note", None):
-                kwargs["video_note"] = True
-            elif doc is not None and (getattr(m, "video", None) or getattr(m, "gif", None) or getattr(m, "audio", None)):
-                kwargs["attributes"] = list(getattr(doc, "attributes", []) or [])
-                if getattr(m, "video", None):
-                    kwargs["supports_streaming"] = True
-                    try:
-                        thumb = await self.client.download_media(m, file=os.path.join(work, "thumb"), thumb=-1)
-                        if thumb:
-                            kwargs["thumb"] = thumb
-                    except Exception:
-                        pass
-            elif doc is not None and not getattr(m, "sticker", None):
-                kwargs["force_document"] = True
-            n = transfer.workers("UPLOAD_WORKERS")
-            size = os.path.getsize(path) if os.path.isfile(path) else 0
+        m, path, caption = msgs[0], paths[0], captions[0]
+        kwargs = {"caption": caption, "reply_to": reply_to}
+        doc = getattr(m, "document", None)
+        if getattr(m, "voice", None):
+            kwargs["voice_note"] = True
+        elif getattr(m, "video_note", None):
+            kwargs["video_note"] = True
+        elif doc is not None and (getattr(m, "video", None) or getattr(m, "gif", None) or getattr(m, "audio", None)):
+            kwargs["attributes"] = list(getattr(doc, "attributes", []) or [])
+            if getattr(m, "video", None):
+                kwargs["supports_streaming"] = True
+                try:
+                    thumb = await self.client.download_media(m, file=os.path.join(self._spool_dir(m), "thumb"),
+                                                             thumb=-1)
+                    if thumb:
+                        kwargs["thumb"] = thumb
+                except Exception:
+                    pass
+        elif doc is not None and not getattr(m, "sticker", None):
+            kwargs["force_document"] = True
+        n = transfer.workers("UPLOAD_WORKERS")
+        size = os.path.getsize(path) if os.path.isfile(path) else 0
 
-            async def upload_and_send():
-                with self.tracker.transfer("up", os.path.basename(path), size, m.id) as progress:
-                    if n > 1 and size > transfer.BIG:
-                        if doc is not None:  # a pre-uploaded handle needs the original metadata
-                            kwargs["attributes"] = list(getattr(doc, "attributes", []) or [])
-                        handle = await transfer.upload(self.client, path, n, progress)
-                        return await self.client.send_file(dest, handle, **kwargs)
-                    return await self.client.send_file(dest, path, progress_callback=progress, **kwargs)
+        async def upload_and_send():
+            with self.tracker.transfer("up", os.path.basename(path), size, m.id) as progress:
+                if n > 1 and size > transfer.BIG:
+                    if doc is not None:  # a pre-uploaded handle needs the original metadata
+                        kwargs["attributes"] = list(getattr(doc, "attributes", []) or [])
+                    handle = await transfer.upload(self.client, path, n, progress)
+                    return await self.client.send_file(dest, handle, **kwargs)
+                return await self.client.send_file(dest, path, progress_callback=progress, **kwargs)
 
-            return _as_list(await with_retry(upload_and_send, retries, "upload"))
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
+        return _as_list(await with_retry(upload_and_send, retries, "upload"))

@@ -6,6 +6,7 @@ import logging
 import os
 from typing import Awaitable, Callable, Iterable, Optional, Union
 
+from source.smartforward.progress import human_size
 from source.smartforward.rules_editor import RulesEditor
 from source.smartforward.wizard import MENU_ROWS, Screen, Wizard
 
@@ -31,13 +32,16 @@ Tools
 /synctopics [source destination] - create missing forum topics
 /whoami - the logged-in account
 /verbose [on|off] - detailed logging
+/spool - saved downloads waiting to be uploaded
+/cleanspool [days] - delete saved downloads (asks first)
 /logs - last log lines
 
 Only one job runs at a time. A stopped job continues where it left off when started again."""
 
 
 COMMANDS = {"start", "menu", "help", "new", "rules", "status", "logs", "stop", "run", "queue", "retry", "progress",
-            "sessions", "session", "resume", "chats", "topics", "synctopics", "whoami", "verbose", "login"}
+            "sessions", "session", "resume", "chats", "topics", "synctopics", "whoami", "verbose", "login", "spool",
+            "cleanspool"}
 LOGIN_TEXT = ("Login cannot be done from the bot. Telegram blocks login codes that are sent through chats, and the "
               "bot only starts after you are logged in. Run `python run.py --login` once on the machine (Docker: "
               "`docker compose run --rm forwarder login`); the session is then saved. /whoami shows the account.")
@@ -74,8 +78,20 @@ async def _capture(fn, *args) -> str:
 class BotApi:
     """Everything the CLI offers, as functions the bot can call. It reuses the CLI code, so both behave alike."""
 
-    def __init__(self, client, db_path: str, config_path: str = ""):
-        self.client, self.db_path, self.config_path = client, db_path, config_path
+    def __init__(self, client, db_path: str, config_path: str = "", media_dir: str = "media"):
+        self.client, self.db_path, self.config_path, self.media_dir = client, db_path, config_path, media_dir
+
+    def spool(self) -> str:
+        from source.smartforward import spool
+        return spool.report(self.media_dir)
+
+    def clean_preview(self, days=None):
+        from source.smartforward import spool
+        return spool.clean(self.media_dir, days, dry_run=True)
+
+    def clean(self, days=None):
+        from source.smartforward import spool
+        return spool.clean(self.media_dir, days, dry_run=False)
 
     def progress(self) -> str:
         from source.smartforward import cli
@@ -174,6 +190,37 @@ class Controller:
     def running(self) -> bool:
         return self.task is not None and not self.task.done()
 
+    def _spool_screen(self) -> Screen:
+        if not self.api:
+            return Screen("Not available.", MENU_ROWS)
+        return Screen(self.api.spool(), [[("🧹 Clean up…", "cs:all")], [("🏠 Menu", "menu")]])
+
+    @staticmethod
+    def _days(arg: str):
+        """None for all, a number of days, or ValueError."""
+        return None if arg in ("", "all") else int(arg)
+
+    def _clean_ask(self, arg: str) -> Screen:
+        if not self.api:
+            return Screen("Not available.", MENU_ROWS)
+        try:
+            days = self._days(arg)
+        except ValueError:
+            return Screen("Usage: /cleanspool [days]", MENU_ROWS)
+        files, size = self.api.clean_preview(days)
+        if not files:
+            return Screen("Nothing to delete.", MENU_ROWS)
+        scope = f"older than {days} days" if days is not None else "all of them"
+        return Screen(f"Delete {files} saved downloads ({human_size(size)}), {scope}?\n"
+                      "Anything not yet uploaded will have to be downloaded again.",
+                      [[("🗑 Yes, delete", f"cy:{arg or 'all'}"), ("No", "spool")]])
+
+    def _clean_do(self, arg: str) -> Screen:
+        if not self.api:
+            return Screen("Not available.", MENU_ROWS)
+        files, size = self.api.clean(self._days(arg))
+        return Screen(f"Deleted {files} saved downloads ({human_size(size)}).", MENU_ROWS)
+
     def _progress_screen(self) -> Screen:
         return Screen(self.api.progress() if self.api else "Not available.", PROGRESS_ROWS)
 
@@ -239,6 +286,12 @@ class Controller:
             return screen
         if data == "sync":
             return await self.wizard.start_sync(sender_id) if self.wizard else Screen("Not available.", MENU_ROWS)
+        if data == "spool":
+            return self._spool_screen()
+        if data.startswith("cs:"):
+            return self._clean_ask(data[3:])
+        if data.startswith("cy:"):
+            return self._clean_do(data[3:])
         if data == "progress":
             return self._progress_screen()
         if data == "sessions":
@@ -279,6 +332,10 @@ class Controller:
         if cmd in ("start", "menu"):
             return Screen("What do you want to do?", MENU_ROWS)
         raw_args = words[1:]
+        if cmd == "spool":
+            return self._spool_screen()
+        if cmd == "cleanspool":
+            return self._clean_ask(raw_args[0].lower() if raw_args else "all")
         if cmd == "progress":
             return self._progress_screen()
         if cmd == "sessions":
@@ -431,6 +488,7 @@ async def run_bot(client, config_path: str, run_job, status_text):
                 ("rules", "edit the rules with buttons"), ("progress", "files downloading and uploading now"),
                 ("sessions", "recent runs and their ids"), ("resume", "continue a run: /resume <id>"),
                 ("chats", "list your chats"), ("synctopics", "create missing forum topics"),
+                ("spool", "saved downloads waiting to upload"),
                 ("status", "progress and current job"), ("run", "start forwarding"),
                 ("queue", "scan, then download and upload in order"), ("retry", "retry failed items"),
                 ("stop", "stop the current job"), ("logs", "last log lines"), ("help", "list commands"))]))

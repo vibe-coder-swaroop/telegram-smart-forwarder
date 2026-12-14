@@ -14,6 +14,7 @@ MENU_ROWS = [
     [("📈 Progress", "progress"), ("🗂 Sessions", "sessions")],
     [("▶ Run saved rules", "run"), ("🔁 Retry failed", "retry")],
     [("⚙ Edit rules", "r:home"), ("🧵 Sync topics", "sync")],
+    [("🗃 Saved downloads", "spool")],
     [("⏹ Stop", "stop")],
 ]
 PREFIX = {"src": "src", "src_topic": "st", "dst": "dst", "dst_topic": "dt", "send": "sm", "run": "ra"}

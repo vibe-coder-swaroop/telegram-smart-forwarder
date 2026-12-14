@@ -32,16 +32,17 @@ def test_not_enough_space_is_not_retried(tmp_path):
         transfer.check_space(str(tmp_path), 10 ** 15)
 
 
-def test_old_partials_are_removed(tmp_path):
+def test_partials_are_never_deleted_automatically(tmp_path):
     part = tmp_path / "partial"
     part.mkdir()
     old, new = part / "1.part", part / "2.part"
     old.write_text("x")
     new.write_text("y")
-    t = time.time() - 8 * 86400
+    t = time.time() - 30 * 86400
     os.utime(old, (t, t))
     Sender(FakeClient([]), str(tmp_path))
-    assert not old.exists() and new.exists()
+    assert old.exists() and new.exists()  # only an explicit clean-up removes them
+    assert transfer.cleanup_partials(str(tmp_path)) == 1 and not old.exists() and new.exists()
 
 
 def test_truncated_download_is_rejected(tmp_path):

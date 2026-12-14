@@ -17,7 +17,7 @@ from source.smartforward.caption import (
 )
 from source.smartforward.config import AppConfig, RouteCfg, RuleCfg
 from source.smartforward.matcher import combine, matches
-from source.smartforward.sender import Sender
+from source.smartforward.sender import Sender, Unavailable
 from source.smartforward.store import Store
 from source.smartforward import transfer
 from source.smartforward.tele_utils import (
@@ -474,29 +474,24 @@ class RouteRunner:
                 async for unit in units:
                     await slots.acquire()
                     msgs = self._to_prefetch(unit)
-                    work = await self.sender.prefetch(msgs, self.cfg.max_retries) if msgs else None
-                    queue.put_nowait((unit, msgs, work))
+                    if msgs:
+                        await self.sender.prefetch(msgs, self.cfg.max_retries)  # saved in the spool
+                    queue.put_nowait(unit)
             finally:
                 queue.put_nowait(None)
 
         task = asyncio.create_task(downloader())
         try:
-            while (item := await queue.get()) is not None:
-                unit, msgs, work = item
+            while (unit := await queue.get()) is not None:
                 try:
                     await self._process(unit)
                 finally:
-                    if work:
-                        self.sender.discard(msgs, work)
                     slots.release()
             await task  # surface errors from reading the source
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-            while not queue.empty():
-                item = queue.get_nowait()
-                if item and item[2]:
-                    self.sender.discard(item[1], item[2])
+            # downloads that were not uploaded stay in the spool for the next run
 
     async def run_live(self):
 
@@ -636,6 +631,13 @@ class RouteRunner:
     # ---------------------------------------------------------
     # Delivery
     # ---------------------------------------------------------
+
+    def _record(self, keep, sent, topic) -> None:
+        """Remember what was delivered, so a retry never sends it again."""
+        scope_topic = topic if self.cfg.dedupe_scope == "topic" else None
+        for idx, (m, i) in enumerate(keep):
+            dest_msg = sent[idx].id if idx < len(sent) else sent[0].id
+            self.store.record_sent(self.src_id, m.id, self.dest_id, dest_msg, topic, i.uid, scope_topic)
 
     async def _deliver(
         self,
@@ -833,11 +835,10 @@ class RouteRunner:
             return True
 
         # Send messages.
+        sent = []
         try:
 
             if is_text:
-
-                sent = []
 
                 for chunk in chunk_text(
                     captions[0],
@@ -864,23 +865,12 @@ class RouteRunner:
                     self.restricted,
                 )
 
-                for extra in extras:
-
-                    for chunk in chunk_text(
-                        extra,
-                        4096,
-                    ):
-
-                        await self.sender.send_text(
-                            self.dest,
-                            chunk,
-                            topic,
-                            cfg.max_retries,
-                        )
-
         except Exception as e:
 
             self.stats["failed"] += 1
+
+            if isinstance(e, Unavailable):  # gone for good: counted apart, never retried
+                self.stats["unavailable"] = self.stats.get("unavailable", 0) + 1
 
             log.error(
                 "[%s] FAILED messages %s: %s: %s",
@@ -896,35 +886,52 @@ class RouteRunner:
                 f"{type(e).__name__}: {e}",
             )
 
+            if sent:  # part of a long text was delivered: remember it so a retry does not repeat it
+                self._record(keep, sent, topic)
+
             if cfg.on_failure == "halt":
                 raise
 
             return False
 
-        # Record successful deliveries.
-        scope_topic = (
-            topic
-            if cfg.dedupe_scope == "topic"
-            else None
-        )
+        # The delivery is recorded BEFORE anything optional, so a later failure never sends the media again.
+        self._record(keep, sent, topic)
 
-        for idx, (m, i) in enumerate(keep):
+        for extra in extras:
 
-            dest_msg = (
-                sent[idx].id
-                if idx < len(sent)
-                else sent[0].id
-            )
+            try:
 
-            self.store.record_sent(
-                self.src_id,
-                m.id,
-                self.dest_id,
-                dest_msg,
-                topic,
-                i.uid,
-                scope_topic,
-            )
+                for chunk in chunk_text(
+                    extra,
+                    4096,
+                ):
+
+                    await self.sender.send_text(
+                        self.dest,
+                        chunk,
+                        topic,
+                        cfg.max_retries,
+                    )
+
+            except Exception as e:
+
+                self.stats["followup_failed"] = self.stats.get("followup_failed", 0) + 1
+
+                log.error(
+                    "[%s] The caption overflow of messages %s was not sent (%s: %s); the media itself was delivered",
+                    cfg.name,
+                    ids,
+                    type(e).__name__,
+                    e,
+                )
+
+                self.store.record_failed(
+                    self.key,
+                    ids,
+                    f"caption overflow not sent: {type(e).__name__}: {e}",
+                )
+
+                break
 
         self.stats["sent"] += len(keep)
 

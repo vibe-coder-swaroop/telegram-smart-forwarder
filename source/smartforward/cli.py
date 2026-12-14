@@ -7,11 +7,12 @@ import json
 import logging
 import logging.handlers
 import os
+import shutil
 import sys
 import time
 
 from source.smartforward import config as cfgmod
-from source.smartforward import progress
+from source.smartforward import lock, progress, spool
 from source.smartforward.engine import run_all
 from source.smartforward.store import Store
 
@@ -273,6 +274,30 @@ async def run_with_client(client, config_path=DEFAULT_CONFIG, mode="both", dry_r
         store.close()
 
 
+def init_rules(path: str) -> str:
+    """Create the rules file from the example, never overwriting an existing one."""
+    if os.path.exists(path):
+        return f"{path} already exists - not touching it."
+    example = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "rules.example.json")
+    if not os.path.exists(example):
+        return "rules.example.json was not found next to the program. Create the file by hand or use /rules in the bot."
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    shutil.copyfile(example, path)
+    return f"Created {path}. Edit the chat ids and topic ids (or use /rules in the bot)."
+
+
+def clean_spool_report(older_than=None, yes=False, media_dir=None) -> str:
+    from source.utils.Constants import MEDIA_FOLDER_PATH
+    files, size = spool.clean(media_dir or MEDIA_FOLDER_PATH, older_than, dry_run=not yes)
+    scope = f"older than {older_than} days" if older_than is not None else "all"
+    if not files:
+        return "Nothing to delete."
+    if yes:
+        return f"Deleted {files} saved downloads ({progress.human_size(size)}), {scope}."
+    return (f"Would delete {files} saved downloads ({progress.human_size(size)}), {scope}. Anything not yet uploaded "
+            "would have to be downloaded again. Add --yes to delete.")
+
+
 def progress_report(db_path=None) -> str:
     return _report(lambda store: progress.progress_text(store, progress.CURRENT["tracker"]), db_path)
 
@@ -329,14 +354,22 @@ async def _amain(args):
         except cfgmod.ConfigError:
             pass
     cred = _pick_credentials(phone)
+    session_lock = lock.SessionLock(SESSION_PREFIX_PATH + cred.phone_number + ".lock")
+    try:
+        session_lock.acquire()  # two processes on one session give "wrong session ID" errors
+    except lock.SessionBusy as e:
+        sys.exit(str(e))
+    lock.harden(SESSION_FOLDER_PATH, RESOURCE_FILE_PATH)
     client = TelegramClient(SESSION_PREFIX_PATH + cred.phone_number, int(cred.api_id), cred.api_hash)
     await client.connect()
     if not await client.is_user_authorized():
         if not sys.stdin.isatty():
             await client.disconnect()
+            session_lock.release()
             sys.exit("Not logged in and no terminal available for the login code.\n"
                      "Run once interactively:  docker compose run --rm forwarder login   (or: python run.py --login)")
         await client.start(phone=cred.phone_number)  # asks for the code (and 2FA password)
+    lock.harden(SESSION_FOLDER_PATH, RESOURCE_FILE_PATH)  # the session file exists by now
     try:
         if args.login:
             me = await client.get_me()
@@ -361,6 +394,7 @@ async def _amain(args):
             await run_with_client(client, args.config, args.mode, args.dry_run, args.retry_failed, args.queue)
     finally:
         await client.disconnect()
+        session_lock.release()
 
 
 def main(argv=None):
@@ -377,6 +411,12 @@ def main(argv=None):
     p.add_argument("--sessions", action="store_true", help="list recent runs (sessions) with their ids, then exit")
     p.add_argument("--session", metavar="ID", help="show the details of one session, then exit")
     p.add_argument("--resume", metavar="ID", help="continue a session with its saved settings and rules")
+    p.add_argument("--spool", action="store_true", help="show saved downloads waiting for upload, then exit")
+    p.add_argument("--clean-spool", action="store_true",
+                   help="delete saved downloads (only lists what would go unless --yes is given)")
+    p.add_argument("--older-than", type=int, metavar="DAYS", help="with --clean-spool: only items older than this")
+    p.add_argument("--yes", action="store_true", help="with --clean-spool: really delete")
+    p.add_argument("--init", action="store_true", help="create the rules file from the example, then exit")
     p.add_argument("--phone", help="which saved account to use (default: first / 'account' in rules.json)")
     p.add_argument("--login", action="store_true", help="log in interactively, save the session and exit")
     p.add_argument("--list-chats", action="store_true", help="print chat ids and exit")
@@ -391,6 +431,13 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.status:
         show_status(args.config)
+        return
+    if args.init:
+        print(init_rules(args.config))
+        return
+    if args.spool or args.clean_spool:
+        from source.utils.Constants import MEDIA_FOLDER_PATH
+        print(spool.report(MEDIA_FOLDER_PATH) if args.spool else clean_spool_report(args.older_than, args.yes))
         return
     for flag, report in ((args.progress, progress_report), (args.sessions, sessions_report),
                          (args.session, lambda: session_report(args.session))):

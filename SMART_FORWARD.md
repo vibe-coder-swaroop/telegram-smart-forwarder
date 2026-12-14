@@ -11,7 +11,7 @@ you have joined (private channels and groups included) into forum topics of your
 - Skip duplicates: by source message and by file identity (SQLite file resources/smartforward.db).
 - No "Forwarded from" tag: everything is sent as a new message (copy by reference, or download + re-upload).
 - Protected content ("Restrict saving content"): never copied or downloaded.
-- If copying by reference fails for another reason, falls back to download + upload; temp files are cleaned.
+- If copying by reference fails for another reason, falls back to download + upload; every download is kept until Telegram confirms the upload (see Reliability).
 - Caption editing: strip links/@usernames/#hashtags, find/replace (regex), drop lines, prepend/append,
   templates ({source} {date} {filename} {rule} {msg_id}), default caption, long-caption overflow handling.
 - Reliability: FloodWait auto-sleep, retries with backoff, failed items recorded and re-runnable,
@@ -65,7 +65,7 @@ Useful variations:
 - Stop: `docker compose stop` (it waits for the current upload; progress is checkpointed, so restarts resume).
 
 What lives in `./data`: `resources/rules.json`, `resources/smartforward.db` (dedup + checkpoints),
-`resources/smartforward.log`, `sessions/` (your Telegram login - treat it like a password), `media/` (temp files).
+`resources/smartforward.log`, `sessions/` (your Telegram login - treat it like a password), `media/` (saved downloads waiting for upload; see Reliability).
 Never commit `data/` or `.env` (both are git-ignored). Back up `data/` to keep dedup history and the login.
 Do not run two containers with the same session at once.
 
@@ -110,7 +110,7 @@ Run the same command again after a stop or crash. Files already posted are skipp
 
 In Docker, put the env values in `.env`; for queue mode set `command: ["run", "--queue"]` or run `docker compose run --rm forwarder run --queue`.
 
-Before each download the app checks free disk space, and it never uploads a file whose size differs from the original. Partial downloads untouched for 7 days are deleted.
+Before each download the app checks free disk space, and it never uploads a file whose size differs from the original. Saved and partial downloads are never deleted automatically (see Reliability).
 
 ## Control from Telegram (bot)
 
@@ -188,3 +188,29 @@ Docker: `docker compose run --rm forwarder sessions`, `session <id>`, `progress`
 | editing `rules.json` | `/rules` |
 
 Not in the bot: `--login` itself. Telegram blocks login codes that are sent through chats, and the bot only starts once you are logged in, so log in once in a terminal. `--phone` and `--config` pick the account and rules file the bot was started with. In the bot, stop a job with `/stop` (or the Stop button); it ends as a `stopped` session you can resume.
+
+## Reliability
+
+**Saved downloads.** A downloaded file is kept in `media/spool/` with its size and SHA-256 checksum until Telegram has confirmed the upload. If the upload fails or is slow, the next attempt (or the next run) uploads the saved file instead of downloading it again, after checking it is undamaged. Only a confirmed upload removes it. Nothing is deleted automatically, including failed items and partial downloads, so the disk can fill up if you leave failures alone. See and clean them yourself:
+
+```bash
+python run.py --spool                          # what is saved, and how big
+python run.py --clean-spool --older-than 7     # shows what would be deleted
+python run.py --clean-spool --older-than 7 --yes
+```
+
+In the bot: `/spool` and `/cleanspool [days]` (it asks before deleting). Docker: `docker compose run --rm forwarder spool` and `clean-spool`.
+
+**Expired file references.** Telegram file references expire after a while. When a download fails with one, the app fetches the message again from the source chat, keeps the fresh reference and retries (up to 3 times, separate from the normal retries). If the message was deleted or no longer has media, it is recorded as `Unavailable`, counted separately (`unavailable` in the run summary) and not retried. Media that Telegram removes itself (such as self-destructing media) cannot be recovered by retrying; saving it as soon as it arrives is the only protection.
+
+**Delivery is recorded first.** The sent media is recorded in the database right after Telegram confirms it, before any follow-up caption message. If a follow-up message fails, the media is not sent again; the failure is logged and recorded as "caption overflow not sent". A long text of which only some parts were delivered is likewise not repeated.
+
+**One process per Telegram session.** Two programs using one session file (for example `docker compose run ...` while the bot container is running) make Telegram answer "Server replied with a wrong session ID". The app now locks the session while it runs and tells you which process holds it. Stop the other one first, or control the running bot from Telegram. `--status`, `--sessions`, `--progress`, `--spool` and `--clean-spool` do not use Telegram and are always safe to run.
+
+**Connection trouble.** After a connection or session-integrity error the app uses one transfer worker for the rest of that run. For troubleshooting, start with `TRANSFER_WORKERS=1` and `QUEUE_SIZE=0` and raise them step by step.
+
+**Missing rules file.** `python run.py --init` (Docker: `docker compose run --rm forwarder init`) creates `resources/rules.json` from the example without overwriting an existing file; you can also build it from the bot with `/rules`.
+
+**Secrets.** Telegram session files and `credentials.json` are set to owner-only permissions each time the app starts, and the session folder to `700`. Your API id and hash must be stored somewhere readable by the app, so protect the `data` folder, `sessions/` and `.env` like passwords and never commit them. Dependencies are pinned to the tested versions (`requirements.txt`; test tools in `requirements-dev.txt`).
+
+**Live check.** The unit tests use a fake Telegram client. `tests/integration/test_live.py` talks to real Telegram (download, checksum, refresh the reference, re-upload, confirm, clean up) and only runs with `TG_LIVE_TEST=1`; its docstring lists the variables. Stop the forwarder and bot before running it.

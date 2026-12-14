@@ -23,4 +23,4 @@ def test_download_ahead_keeps_order_and_cleans_up(tmp_path, monkeypatch):
     assert [e for e in ev if e != "up"] == [f"down{i}" for i in range(1, 6)]  # each fetched once
     assert ev.count("up") == 5
     assert ev.index("down2") < ev.index("up")  # downloading runs ahead of uploading
-    assert not any((tmp_path / "media").glob("*"))
+    assert not any(p.is_file() for p in (tmp_path / "media").rglob("*"))  # delivered, so nothing is left saved
