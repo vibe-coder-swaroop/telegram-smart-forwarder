@@ -105,5 +105,3 @@ This project is licensed under the MIT License.
 
 > New: see [SMART_FORWARD.md](SMART_FORWARD.md) for the rules-based, topic-aware forwarder (python run.py).
 
-
-> Based on [MohammadShabib/Telegram-Forwarder-Bot](https://github.com/MohammadShabib/Telegram-Forwarder-Bot) (MIT). The `source/smartforward/` module, `run.py`, tests and rules config are additions.
