@@ -1,5 +1,6 @@
 """Parallel chunk transfers for large files (concurrent requests, not OS threads)."""
 import asyncio
+import logging
 import os
 import shutil
 import time
@@ -18,9 +19,24 @@ def _env(name: str, default: int, low: int, high: int) -> int:
         return default
 
 
+log = logging.getLogger("smartforward")
+_degraded = {"on": False}
+
+
+def degrade(reason: str = "") -> None:
+    """The connection looks unhealthy: use one request at a time for the rest of this run."""
+    if not _degraded["on"]:
+        _degraded["on"] = True
+        log.warning("Connection problems (%s): using 1 transfer worker for the rest of this run.", reason[:80])
+
+
+def reset_degrade() -> None:
+    _degraded["on"] = False
+
+
 def workers(name: str) -> int:
     """DOWNLOAD_WORKERS / UPLOAD_WORKERS, falling back to TRANSFER_WORKERS (1-8, default 4)."""
-    return _env(name, _env("TRANSFER_WORKERS", 4, 1, 8), 1, 8)
+    return 1 if _degraded["on"] else _env(name, _env("TRANSFER_WORKERS", 4, 1, 8), 1, 8)
 
 
 def queue_size() -> int:

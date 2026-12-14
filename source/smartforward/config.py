@@ -169,6 +169,8 @@ def load(path: str) -> AppConfig:
         with open(path, "r", encoding="utf-8") as f:
             return parse(json.load(f))
     except FileNotFoundError:
-        raise ConfigError(f"Config file not found: {path} (copy rules.example.json to {path})")
+        raise ConfigError(f"Config file not found: {path}. Create it with: python run.py --init "
+                          "(Docker: docker compose run --rm forwarder init), then edit it, or build it from the "
+                          "Telegram bot with /rules.")
     except json.JSONDecodeError as e:
         raise ConfigError(f"{path} is not valid JSON: {e}")

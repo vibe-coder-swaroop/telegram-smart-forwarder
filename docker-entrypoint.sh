@@ -1,5 +1,5 @@
 #!/bin/sh
-# Commands:  run (default) | login | bot | status | progress | sessions | session <id> | resume <id> | init | chats | topics <chat> | menu | any other command
+# Commands:  run (default) | login | bot | status | progress | sessions | session <id> | resume <id> | spool | clean-spool [--older-than DAYS] [--yes] | init | chats | topics <chat> | menu | any other command
 set -e
 mkdir -p resources sessions media
 
@@ -15,6 +15,8 @@ case "$cmd" in
   sessions) exec python /app/run.py --sessions "$@" ;;
   session) exec python /app/run.py --session "$@" ;;
   resume) exec python /app/run.py --resume "$@" ;;
+  spool) exec python /app/run.py --spool "$@" ;;
+  clean-spool) exec python /app/run.py --clean-spool "$@" ;;
   chats)  exec python /app/run.py --list-chats "$@" ;;
   topics) exec python /app/run.py --list-topics "$@" ;;
   sync-topics) exec python /app/run.py --sync-topics "$@" ;;
