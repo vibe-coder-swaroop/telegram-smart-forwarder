@@ -12,7 +12,7 @@ import sys
 import time
 
 from source.smartforward import config as cfgmod
-from source.smartforward import lock, progress, spool
+from source.smartforward import chatref, doctor, errors, lock, progress, spool
 from source.smartforward.engine import run_all
 from source.smartforward.store import Store
 
@@ -44,35 +44,10 @@ async def list_chats(client):
 
 
 async def list_topics(client, chat):
-    from telethon import utils
-    from telethon.tl.functions.channels import GetForumTopicsRequest
-
-    await client.get_dialogs()
-    entity = await client.get_entity(
-        int(chat) if str(chat).lstrip("-").isdigit() else chat
-    )
-
-    input_channel = utils.get_input_channel(
-        await client.get_input_entity(entity)
-    )
-
-    res = await client(
-        GetForumTopicsRequest(
-            channel=input_channel,
-            q="",
-            offset_date=None,
-            offset_id=0,
-            offset_topic=0,
-            limit=100
-        )
-    )
-
+    entity = await chatref.resolve_chat(client, chat)
     print(f"Topics in {getattr(entity, 'title', chat)}:")
-    for t in res.topics:
-        print(f"{t.id:>8}  {getattr(t, 'title', '')}")
-
-
-
+    for topic_id, title in await chatref.forum_topics(client, entity):
+        print(f"{topic_id:>8}  {title}")
 
 
 async def sync_topics(client, source_chat, destination_chat):
@@ -84,9 +59,7 @@ async def sync_topics(client, source_chat, destination_chat):
     )
 
     async def get_entity_and_topics(chat):
-        entity = await client.get_entity(
-            int(chat) if str(chat).lstrip("-").isdigit() else chat
-        )
+        entity = await chatref.resolve_chat(client, chat)
         channel = utils.get_input_channel(
             await client.get_input_entity(entity)
         )
@@ -254,6 +227,11 @@ async def run_with_client(client, config_path=DEFAULT_CONFIG, mode="both", dry_r
                                     queue=queue, tracker=tracker)
             for r in runners:
                 log.info("[%s] summary: %s", r.cfg.name, r.stats)
+            problems = [f"{r.cfg.name}: {r.error}" for r in runners if r.error] + \
+                       [f"{n}: {m}" for n, m in runners.skipped]
+            if problems:
+                status, error = "failed", "; ".join(problems)[:500]
+                log.error("Finished with problems:\n  %s", "\n  ".join(problems))
             return runners
         except (asyncio.CancelledError, KeyboardInterrupt):
             status = "stopped"
@@ -296,6 +274,19 @@ def clean_spool_report(older_than=None, yes=False, media_dir=None) -> str:
         return f"Deleted {files} saved downloads ({progress.human_size(size)}), {scope}."
     return (f"Would delete {files} saved downloads ({progress.human_size(size)}), {scope}. Anything not yet uploaded "
             "would have to be downloaded again. Add --yes to delete.")
+
+
+def _has_problems(runners) -> bool:
+    return any(r.error for r in runners) or bool(getattr(runners, "skipped", ()))
+
+
+def _log_crash(e: BaseException) -> None:
+    """Write the full traceback to the log file only; the screen gets the plain explanation."""
+    record = logging.LogRecord("smartforward", logging.ERROR, __file__, 0, "Unexpected error: %s", (e,),
+                               (type(e), e, e.__traceback__))
+    for handler in logging.getLogger("smartforward").handlers:
+        if isinstance(handler, logging.FileHandler):
+            handler.handle(record)
 
 
 def progress_report(db_path=None) -> str:
@@ -378,6 +369,11 @@ async def _amain(args):
             await list_chats(client)
         elif args.list_topics:
             await list_topics(client, args.list_topics)
+        elif args.check:
+            lines = await doctor.check(client, args.config)
+            print(doctor.format_check(lines))
+            if any(mark == doctor.BAD for mark, _ in lines):
+                sys.exit(1)
         elif args.bot:
             from source.smartforward.bot import run_bot
 
@@ -389,9 +385,10 @@ async def _amain(args):
             source_chat, destination_chat = args.sync_topics
             await sync_topics(client, source_chat, destination_chat)
         elif args.resume:
-            await run_with_client(client, args.config, session=args.resume)
+            return _has_problems(await run_with_client(client, args.config, session=args.resume))
         else:
-            await run_with_client(client, args.config, args.mode, args.dry_run, args.retry_failed, args.queue)
+            return _has_problems(await run_with_client(client, args.config, args.mode, args.dry_run,
+                                                       args.retry_failed, args.queue))
     finally:
         await client.disconnect()
         session_lock.release()
@@ -417,6 +414,8 @@ def main(argv=None):
     p.add_argument("--older-than", type=int, metavar="DAYS", help="with --clean-spool: only items older than this")
     p.add_argument("--yes", action="store_true", help="with --clean-spool: really delete")
     p.add_argument("--init", action="store_true", help="create the rules file from the example, then exit")
+    p.add_argument("--check", action="store_true",
+                   help="test the rules file and every chat in it (needs login), then exit")
     p.add_argument("--phone", help="which saved account to use (default: first / 'account' in rules.json)")
     p.add_argument("--login", action="store_true", help="log in interactively, save the session and exit")
     p.add_argument("--list-chats", action="store_true", help="print chat ids and exit")
@@ -448,8 +447,12 @@ def main(argv=None):
     import signal
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))  # docker stop => clean exit
     try:
-        asyncio.run(_amain(args))
+        if asyncio.run(_amain(args)):
+            sys.exit(1)  # the run ended with problems; they were printed above and are in the session
     except cfgmod.ConfigError as e:
         sys.exit(f"Config error: {e}")
     except KeyboardInterrupt:
-        print("\nStopped.")
+        print("\nStopped. See your runs with: python run.py --sessions")
+    except Exception as e:
+        _log_crash(e)
+        sys.exit(f"Error: {errors.explain(e)}\n(The technical details are in resources/smartforward.log.)")

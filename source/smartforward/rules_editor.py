@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Optional
 
+from source.smartforward import chatref
 from source.smartforward import config as cfgmod
 from source.smartforward.wizard import MENU_ROWS, Screen
 
@@ -129,15 +130,11 @@ def _short(text, n=60) -> str:
 
 
 def _ref(text: str):
-    """A chat id, @username, plain username or t.me link; anything else is a typo."""
-    t = text.strip()
-    if re.fullmatch(r"-?\d+", t):
-        return int(t)
-    if re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{3,}", t):
-        return t if t.startswith("@") else "@" + t
-    if re.fullmatch(r"(https?://)?t\.me/[A-Za-z0-9_+/-]+", t):
-        return t
-    raise cfgmod.ConfigError("not a chat id or @username")
+    """A chat id, @username, plain username or t.me link (a link with a topic or an invite is kept whole)."""
+    try:
+        return chatref.store_value(chatref.parse_chat_ref(text))
+    except ValueError as e:
+        raise cfgmod.ConfigError(str(e))
 
 
 def _parse(kind: str, text: str):
@@ -500,8 +497,8 @@ class RulesEditor:
     def _set_ref(route: dict, key: str, text: str):
         try:
             route[key] = _ref(text)
-        except cfgmod.ConfigError:
-            return "Send a chat id like -1001234567890 or an @username."
+        except cfgmod.ConfigError as e:
+            return str(e)
 
     def _set_query(self, st: EState):
         def apply(t):

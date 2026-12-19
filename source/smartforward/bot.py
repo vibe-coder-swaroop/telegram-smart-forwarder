@@ -6,6 +6,8 @@ import logging
 import os
 from typing import Awaitable, Callable, Iterable, Optional, Union
 
+from source.smartforward import chatref, doctor
+from source.smartforward.errors import explain
 from source.smartforward.progress import human_size
 from source.smartforward.rules_editor import RulesEditor
 from source.smartforward.wizard import MENU_ROWS, Screen, Wizard
@@ -32,6 +34,7 @@ Tools
 /synctopics [source destination] - create missing forum topics
 /whoami - the logged-in account
 /verbose [on|off] - detailed logging
+/check - test the rules file and every chat in it
 /spool - saved downloads waiting to be uploaded
 /cleanspool [days] - delete saved downloads (asks first)
 /logs - last log lines
@@ -41,7 +44,7 @@ Only one job runs at a time. A stopped job continues where it left off when star
 
 COMMANDS = {"start", "menu", "help", "new", "rules", "status", "logs", "stop", "run", "queue", "retry", "progress",
             "sessions", "session", "resume", "chats", "topics", "synctopics", "whoami", "verbose", "login", "spool",
-            "cleanspool"}
+            "cleanspool", "check"}
 LOGIN_TEXT = ("Login cannot be done from the bot. Telegram blocks login codes that are sent through chats, and the "
               "bot only starts after you are logged in. Run `python run.py --login` once on the machine (Docker: "
               "`docker compose run --rm forwarder login`); the session is then saved. /whoami shows the account.")
@@ -84,6 +87,9 @@ class BotApi:
     def spool(self) -> str:
         from source.smartforward import spool
         return spool.report(self.media_dir)
+
+    async def check(self) -> str:
+        return doctor.format_check(await doctor.check(self.client, self.config_path))
 
     def clean_preview(self, days=None):
         from source.smartforward import spool
@@ -190,6 +196,11 @@ class Controller:
     def running(self) -> bool:
         return self.task is not None and not self.task.done()
 
+    async def _check(self) -> Screen:
+        if not self.api:
+            return Screen("Not available.", MENU_ROWS)
+        return Screen(await self._safe(self.api.check), MENU_ROWS)
+
     def _spool_screen(self) -> Screen:
         if not self.api:
             return Screen("Not available.", MENU_ROWS)
@@ -248,7 +259,7 @@ class Controller:
         try:
             return await fn(*args)
         except Exception as e:
-            return f"Failed: {type(e).__name__}: {e}"
+            return f"Failed: {explain(e)}"
 
     def _status(self) -> str:
         job = f"Running: {self.label}" if self.running else "No job running."
@@ -286,6 +297,8 @@ class Controller:
             return screen
         if data == "sync":
             return await self.wizard.start_sync(sender_id) if self.wizard else Screen("Not available.", MENU_ROWS)
+        if data == "check":
+            return await self._check()
         if data == "spool":
             return self._spool_screen()
         if data.startswith("cs:"):
@@ -332,6 +345,8 @@ class Controller:
         if cmd in ("start", "menu"):
             return Screen("What do you want to do?", MENU_ROWS)
         raw_args = words[1:]
+        if cmd == "check":
+            return await self._check()
         if cmd == "spool":
             return self._spool_screen()
         if cmd == "cleanspool":
@@ -393,13 +408,19 @@ class Controller:
     async def _run(self, label: str, kwargs: dict, job=None):
         try:
             result = await (job or self.job)(**kwargs)
-            lines = [result] if isinstance(result, str) else [f"{r.cfg.name}: {r.stats}" for r in result or []]
-            await self.notify(f"Finished: {label}\n" + "\n".join(lines))
+            if isinstance(result, str):
+                lines, problems = [result], False
+            else:
+                lines = [f"{r.cfg.name}: {r.stats}" + (f"\n   ⚠ {r.error}" if getattr(r, "error", None) else "")
+                         for r in result or []]
+                lines += [f"⚠ Skipped {n}: {m}" for n, m in getattr(result, "skipped", ())]
+                problems = any(getattr(r, "error", None) for r in result or []) or bool(getattr(result, "skipped", ()))
+            await self.notify(f"{'Finished with problems' if problems else 'Finished'}: {label}\n" + "\n".join(lines))
         except asyncio.CancelledError:
             await self.notify(f"Stopped: {label}")
         except Exception as e:  # tell the admin instead of dying silently
             log.exception("Bot job failed")
-            await self.notify(f"Failed: {label}\n{type(e).__name__}: {e}")
+            await self.notify(f"Failed: {label}\n{explain(e)}")
 
     async def shutdown(self):
         if self.running:
@@ -419,14 +440,13 @@ async def _list_chats(client) -> list:
     return out
 
 
-async def _list_topics(client, chat_id: int) -> list:
-    from telethon import utils
-    from telethon.tl.functions.channels import GetForumTopicsRequest
+async def _list_topics(client, chat) -> list:
+    entity = await chatref.resolve_chat(client, chat)
+    return await chatref.forum_topics(client, entity)
 
-    entity = await client.get_entity(chat_id)
-    res = await client(GetForumTopicsRequest(channel=utils.get_input_channel(await client.get_input_entity(entity)),
-                                             q="", offset_date=None, offset_id=0, offset_topic=0, limit=100))
-    return [(t.id, getattr(t, "title", "") or str(t.id)) for t in res.topics]
+
+async def _lookup_chat(client, text: str) -> dict:
+    return chatref.describe_entity(await chatref.resolve_chat(client, text))
 
 
 async def run_bot(client, config_path: str, run_job, status_text):
@@ -449,7 +469,8 @@ async def run_bot(client, config_path: str, run_job, status_text):
             except Exception as e:
                 log.warning("Could not message admin %s: %s", admin, e)
 
-    wizard = Wizard(lambda: _list_chats(client), lambda chat_id: _list_topics(client, chat_id))
+    wizard = Wizard(lambda: _list_chats(client), lambda chat_id: _list_topics(client, chat_id),
+                    lambda text: _lookup_chat(client, text))
     editor = RulesEditor(config_path, lambda: _list_chats(client), lambda ref: _list_topics(client, ref))
     from source.smartforward.cli import DEFAULT_DB
     api = BotApi(client, DEFAULT_DB, config_path)
@@ -459,19 +480,34 @@ async def run_bot(client, config_path: str, run_job, status_text):
         from telethon import Button
         return [[Button.inline(label, data.encode()) for label, data in row] for row in screen.rows] or None
 
+    async def fail(event, e):
+        log.exception("Bot handler failed")
+        if event.sender_id in admins:
+            try:
+                await event.respond(f"⚠ {explain(e)}"[:4000])
+            except Exception:
+                pass
+
     @bot.on(events.NewMessage(incoming=True))
     async def on_message(event):
         if not event.is_private:
             return
-        reply = await ctrl.handle(event.sender_id, event.raw_text or "")
-        if isinstance(reply, Screen):
-            await event.respond(reply.text[:4000], buttons=markup(reply))
-        elif reply:
-            await event.reply(reply[:4000])
+        try:
+            reply = await ctrl.handle(event.sender_id, event.raw_text or "")
+            if isinstance(reply, Screen):
+                await event.respond(reply.text[:4000], buttons=markup(reply))
+            elif reply:
+                await event.reply(reply[:4000])
+        except Exception as e:
+            await fail(event, e)
 
     @bot.on(events.CallbackQuery)
     async def on_button(event):
-        screen = await ctrl.handle_callback(event.sender_id, (event.data or b"").decode())
+        try:
+            screen = await ctrl.handle_callback(event.sender_id, (event.data or b"").decode())
+        except Exception as e:
+            await fail(event, e)
+            screen = None
         if screen is not None:
             try:
                 await event.edit(screen.text[:4000], buttons=markup(screen))
@@ -488,7 +524,7 @@ async def run_bot(client, config_path: str, run_job, status_text):
                 ("rules", "edit the rules with buttons"), ("progress", "files downloading and uploading now"),
                 ("sessions", "recent runs and their ids"), ("resume", "continue a run: /resume <id>"),
                 ("chats", "list your chats"), ("synctopics", "create missing forum topics"),
-                ("spool", "saved downloads waiting to upload"),
+                ("spool", "saved downloads waiting to upload"), ("check", "test the rules and every chat in them"),
                 ("status", "progress and current job"), ("run", "start forwarding"),
                 ("queue", "scan, then download and upload in order"), ("retry", "retry failed items"),
                 ("stop", "stop the current job"), ("logs", "last log lines"), ("help", "list commands"))]))

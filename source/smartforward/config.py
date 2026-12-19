@@ -1,6 +1,8 @@
 """Loads and validates resources/rules.json."""
 import copy
 import json
+
+from source.smartforward import chatref
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Union
 
@@ -69,17 +71,10 @@ class AppConfig:
 
 
 def _chat_ref(v, where):
-    if isinstance(v, bool) or v is None:
-        raise ConfigError(f"{where}: must be a chat id or @username")
-    if isinstance(v, int):
-        return v
-    if isinstance(v, str):
-        s = v.strip()
-        if s.lstrip("-").isdigit():
-            return int(s)
-        if s:
-            return s
-    raise ConfigError(f"{where}: must be a chat id or @username")
+    try:
+        return chatref.store_value(chatref.parse_chat_ref(v))
+    except ValueError as e:
+        raise ConfigError(f"{where}: {e}")
 
 
 def _check_ops(ops, where):

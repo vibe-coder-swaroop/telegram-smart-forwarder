@@ -8,7 +8,7 @@ from typing import List, Optional, Tuple
 
 class Store:
     def __init__(self, path: str = "resources/smartforward.db"):
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path, timeout=30)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS sent(
