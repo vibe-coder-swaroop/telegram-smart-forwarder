@@ -191,6 +191,7 @@ async def run_with_client(client, config_path=DEFAULT_CONFIG, mode="both", dry_r
     store = Store(DEFAULT_DB)
     try:
         store.mark_stale()
+        store.reset_stale_file_jobs()
         if session:
             row = store.find_session(session)
             if row is None:

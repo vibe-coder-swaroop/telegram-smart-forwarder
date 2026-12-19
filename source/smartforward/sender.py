@@ -13,7 +13,7 @@ except Exception:  # pragma: no cover
     class SlowModeWaitError(Exception):
         seconds = 30
 
-from source.smartforward import spool, transfer
+from source.smartforward import spool, transfer, pipeline
 from source.smartforward.progress import Tracker
 
 log = logging.getLogger("smartforward")
@@ -75,11 +75,20 @@ def _looks_restricted(e: Exception) -> bool:
 
 
 class Sender:
-    def __init__(self, client, media_dir: str = "media", tracker: Optional[Tracker] = None):
+    def __init__(self, client, media_dir: str = "media", tracker: Optional[Tracker] = None,
+                 store=None, streaming: Optional[bool] = None):
         self.client = client
         self.media_dir = media_dir
         self.tracker = tracker or Tracker()  # records every download and upload
         self._fresh = set()  # spool folders downloaded by this process; older ones are checksummed before use
+        self.store = store
+        self.dry_run = False
+        self.stream_config = pipeline.StreamConfig.from_env()
+        self.streaming = self.stream_config.enabled if streaming is None else bool(streaming)
+        self.pipeline = (
+            pipeline.StreamingTransfer(client, store=store, config=self.stream_config, tracker=self.tracker)
+            if self.streaming else None
+        )
 
     def _spool_dir(self, m) -> str:
         return spool.folder_for(self.media_dir, getattr(m, "chat_id", None) or "chat", m.id)
@@ -151,7 +160,8 @@ class Sender:
                 if _looks_restricted(e):
                     raise  # protected content: never work around it
                 log.info("Copy by reference failed (%s: %s); falling back to download+upload.", type(e).__name__, e)
-        return await self._reupload(msgs, dest, captions, reply_to, retries)
+        return await self._reupload(msgs, dest, captions, reply_to, retries,
+                                    route_key=src_key, src_chat=getattr(msgs[0], "chat_id", 0) or 0)
 
     async def _download(self, m, folder: str):
         n = transfer.workers("DOWNLOAD_WORKERS")
@@ -170,7 +180,51 @@ class Sender:
                 raise IOError(f"download of message {m.id} is incomplete: {os.path.getsize(path)} of {size} bytes")
             return path
 
-    async def _reupload(self, msgs: list, dest, captions: List[str], reply_to, retries: int) -> List:
+    async def _reupload(self, msgs: list, dest, captions: List[str], reply_to, retries: int,
+                        route_key: str = "", src_chat: int = 0) -> List:
+        src_chat = src_chat or getattr(msgs[0], "chat_id", 0) or 0
+        ids = [m.id for m in msgs]
+
+        # Streaming pipeline: download chunks from the source DC, upload parts to the home DC,
+        # then commit through a single send gate. DONE is recorded only after send_file succeeds.
+        if self.streaming and not self.dry_run and self.pipeline:
+            try:
+                handles = await self.pipeline.prepare_unit(route_key, src_chat, msgs)
+            except Exception as e:  # one bad file should not kill the whole unit; fall back
+                log.warning("Streaming prepare failed for messages %s (%s: %s); falling back to spool path",
+                            ids, type(e).__name__, e)
+                handles = None
+            if handles is not None:
+                first = msgs[0]
+                doc = getattr(first, "document", None)
+                kwargs = {}
+                if doc is not None:
+                    kwargs["attributes"] = list(getattr(doc, "attributes", []) or [])
+                if getattr(first, "voice", None):
+                    kwargs["voice_note"] = True
+                elif getattr(first, "video_note", None):
+                    kwargs["video_note"] = True
+                elif doc is not None and (getattr(first, "video", None)
+                                          or getattr(first, "gif", None)
+                                          or getattr(first, "audio", None)):
+                    if getattr(first, "video", None):
+                        kwargs["supports_streaming"] = True
+                try:
+                    sent = await self.pipeline.commit_gate.submit(
+                        dest, handles, captions, reply_to, kwargs, album=len(handles) > 1)
+                    await self.pipeline.mark_unit_done(route_key, ids)
+                    if not sent or not all(getattr(s, "id", None) for s in sent):
+                        raise RuntimeError("Telegram did not confirm the streaming upload")
+                    log.info("Streamed messages %s -> %s", ids, dest)
+                    return _as_list(sent)
+                except Exception as e:
+                    await self.pipeline.mark_unit_failed(route_key, ids, str(e))
+                    log.warning("Streaming send failed for messages %s (%s: %s); falling back to spool path",
+                                ids, type(e).__name__, e)
+
+        return await self._reupload_from_spool(msgs, dest, captions, reply_to, retries)
+
+    async def _reupload_from_spool(self, msgs: list, dest, captions: List[str], reply_to, retries: int) -> List:
         limit = asyncio.Semaphore(3)  # album items downloaded at once
 
         async def fetch(m):
@@ -227,3 +281,8 @@ class Sender:
                 return await self.client.send_file(dest, path, progress_callback=progress, **kwargs)
 
         return _as_list(await with_retry(upload_and_send, retries, "upload"))
+
+    async def close(self) -> None:
+        """Stop the streaming commit gate and any open exported sender pools."""
+        if self.pipeline is not None:
+            await self.pipeline.close()

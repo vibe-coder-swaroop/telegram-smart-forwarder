@@ -27,6 +27,13 @@ class Store:
             id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT, msg_id INTEGER, name TEXT, direction TEXT,
             total INTEGER, done INTEGER, state TEXT, attempt INTEGER, started REAL, updated REAL, finished REAL,
             error TEXT);
+        CREATE TABLE IF NOT EXISTS file_jobs(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session TEXT, route_key TEXT, src_chat INTEGER, src_msg INTEGER, file_size INTEGER,
+            status TEXT, retries INTEGER DEFAULT 0, max_retries INTEGER DEFAULT 3,
+            part_index INTEGER, parts INTEGER, file_id INTEGER, parts_uploaded INTEGER DEFAULT 0,
+            error TEXT, created REAL, updated REAL, done REAL,
+            UNIQUE(route_key, src_msg));
         """)
         self.db.commit()
 
@@ -167,6 +174,89 @@ class Store:
             if state == "done":
                 out["down" if direction == "down" else "up"] += size
         return out
+
+    # -- durable file jobs (streaming pipeline) ---------------------------------------
+    FILE_JOB_FIELDS = {"status", "retries", "max_retries", "part_index", "parts", "file_id",
+                       "parts_uploaded", "error", "updated", "done"}
+
+    def add_file_job(self, session: str, route_key: str, src_chat: int, src_msg: int,
+                     file_size: int, max_retries: int = 3) -> int:
+        """Create or reset a file job. Returns the job id. A DONE job is reused as-is."""
+        now = time.time()
+        row = self.db.execute(
+            "SELECT id, status FROM file_jobs WHERE route_key=? AND src_msg=?",
+            (route_key, src_msg)).fetchone()
+        if row:
+            job_id, status = row
+            if status == "done":
+                return job_id
+            self.db.execute(
+                "UPDATE file_jobs SET status='queued', retries=0, error=NULL, max_retries=?, "
+                "file_size=?, updated=? WHERE id=?",
+                (max_retries, file_size, now, job_id))
+            self.db.commit()
+            return job_id
+        cur = self.db.execute(
+            "INSERT INTO file_jobs(session, route_key, src_chat, src_msg, file_size, status, retries, "
+            "max_retries, created, updated) VALUES(?,?,?,?,?,'queued',0,?,?,?)",
+            (session, route_key, src_chat, src_msg, file_size, max_retries, now, now))
+        self.db.commit()
+        return cur.lastrowid
+
+    def file_job_status(self, route_key: str, src_msg: int) -> Optional[str]:
+        row = self.db.execute(
+            "SELECT status FROM file_jobs WHERE route_key=? AND src_msg=?",
+            (route_key, src_msg)).fetchone()
+        return row[0] if row else None
+
+    def update_file_job(self, job_id: int, **fields) -> None:
+        fields = {k: v for k, v in fields.items() if k in self.FILE_JOB_FIELDS}
+        if not fields:
+            return
+        now = time.time()
+        fields["updated"] = now
+        self.db.execute(
+            f"UPDATE file_jobs SET {', '.join(k + '=?' for k in fields)} WHERE id=?",
+            (*fields.values(), job_id))
+        self.db.commit()
+
+    def mark_file_jobs_done(self, route_key: str, src_msgs: list) -> None:
+        now = time.time()
+        for src_msg in src_msgs:
+            self.db.execute(
+                "UPDATE file_jobs SET status='done', done=?, updated=? WHERE route_key=? AND src_msg=? "
+                "AND status!='done'",
+                (now, now, route_key, src_msg))
+        self.db.commit()
+
+    def mark_file_jobs_failed(self, route_key: str, src_msgs: list, error: str) -> None:
+        now = time.time()
+        for src_msg in src_msgs:
+            self.db.execute(
+                "UPDATE file_jobs SET status='failed', retries=retries+1, error=?, updated=? "
+                "WHERE route_key=? AND src_msg=? AND status!='done'",
+                (error[:300], now, route_key, src_msg))
+        self.db.commit()
+
+    def list_file_jobs(self, route_key: str, status: Optional[str] = None, limit: int = 1000) -> list:
+        sql = "SELECT * FROM file_jobs WHERE route_key=?"
+        args: list = [route_key]
+        if status:
+            sql += " AND status=?"
+            args.append(status)
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(limit)
+        return self._rows(sql, tuple(args))
+
+    def reset_stale_file_jobs(self, max_age: float = 600) -> int:
+        """Mark in-flight jobs from a dead process as queued so the next run retries them."""
+        cutoff = time.time() - max_age
+        cur = self.db.execute(
+            "UPDATE file_jobs SET status='queued', updated=? WHERE status IN ('downloading','uploading','committing') "
+            "AND updated<?",
+            (time.time(), cutoff))
+        self.db.commit()
+        return cur.rowcount
 
     def close(self):
         self.db.close()

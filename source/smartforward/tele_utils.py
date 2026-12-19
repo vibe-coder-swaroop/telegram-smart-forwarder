@@ -44,7 +44,7 @@ def file_uid(msg) -> Optional[str]:
 
 def is_protected(msg=None, chat=None) -> bool:
     """True if the owner turned on content protection for this message or chat."""
-    return False #bool(getattr(msg, "noforwards", False) or getattr(chat, "noforwards", False))
+    return bool(getattr(msg, "noforwards", False) or getattr(chat, "noforwards", False))
 
 
 def describe(msg) -> MsgInfo:

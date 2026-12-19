@@ -1069,5 +1069,11 @@ async def run_all(
         for runner in runners:
             runner.register_live()
 
-    await asyncio.gather(*[guarded(r, r.run(do_backfill, do_live)) for r in runners])
+    try:
+        runners = await asyncio.gather(*[guarded(r, r.run(do_backfill, do_live)) for r in runners])
+    finally:
+        try:
+            await sender.close()
+        except Exception as e:  # closing must never mask the run result
+            log.debug("Sender close failed: %s", e)
     return runners

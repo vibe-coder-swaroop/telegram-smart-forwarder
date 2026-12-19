@@ -1,6 +1,7 @@
 """Live tracking of every download and upload, and text reports for sessions."""
 import contextlib
 import logging
+import os
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -241,3 +242,20 @@ def session_text(store, ident: str) -> str:
     if status != "running":
         out.append(f"\nResume: python run.py --resume {row['id']}")
     return "\n".join(out)
+
+
+def apply_runtime_tuning() -> None:
+    """Optional production tuning: uvloop event loop and cryptg crypto (Telethon picks cryptg up
+    automatically). Called before asyncio.run so the policy applies to the new loop."""
+    if os.getenv("SMARTFORWARD_UVLOOP", "1") not in ("0", "false", "no", "off"):
+        try:
+            import uvloop  # type: ignore
+            asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+            log.info("uvloop event loop policy enabled")
+        except Exception as e:
+            log.debug("uvloop not available: %s", e)
+    try:
+        import cryptg  # type: ignore
+        log.info("cryptg accelerated crypto available")
+    except Exception:
+        log.debug("cryptg not available; Telethon will use pure Python crypto")
