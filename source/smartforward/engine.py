@@ -17,6 +17,8 @@ from source.smartforward.caption import (
 )
 from source.smartforward.config import AppConfig, RouteCfg, RuleCfg
 from source.smartforward.matcher import combine, matches
+from source.smartforward.chatref import parse_chat_ref, resolve_chat
+from source.smartforward.errors import UserError, explain
 from source.smartforward.sender import Sender, Unavailable
 from source.smartforward.store import Store
 from source.smartforward import transfer
@@ -27,6 +29,16 @@ from source.smartforward.tele_utils import (
 )
 
 log = logging.getLogger("smartforward")
+
+
+class StopRoute(RuntimeError):
+    """A route stops on purpose (on_failure=halt, or queue mode keeping its order)."""
+
+
+class RunnerList(list):
+    """The routes of a run; `skipped` holds (name, reason) of routes that could not start."""
+    skipped: tuple = ()
+
 
 def _peer_id(entity) -> int:
     try:
@@ -66,6 +78,7 @@ class RouteRunner:
         self.sender = sender
         self.dry_run = dry_run
         self.queue_mode = False
+        self.error = None  # why this route stopped early, in plain words
 
         self.src = None
         self.dest = None
@@ -93,10 +106,25 @@ class RouteRunner:
     # Setup
     # ---------------------------------------------------------
 
+    def _topic_from_link(self):
+        """A topic link (t.me/group/5) names the topic to copy from, when the group is a forum."""
+        try:
+            hint = parse_chat_ref(self.cfg.source).topic
+        except ValueError:
+            return
+        if hint is None or self.cfg.source_topic is not None:
+            return
+        if getattr(self.src, "forum", False):
+            self.cfg.source_topic = hint
+            log.info("[%s] Copying only topic %s, taken from the source link", self.cfg.name, hint)
+        else:
+            log.info("[%s] The number in the source link is ignored: that chat is not a forum", self.cfg.name)
+
     async def resolve(self):
 
-        self.src = await self.client.get_entity(self.cfg.source)
-        self.dest = await self.client.get_entity(self.cfg.destination)
+        self.src = await resolve_chat(self.client, self.cfg.source, "source")
+        self.dest = await resolve_chat(self.client, self.cfg.destination, "destination")
+        self._topic_from_link()
 
         self.src_id = _peer_id(self.src)
         self.dest_id = _peer_id(self.dest)
@@ -566,7 +594,23 @@ class RouteRunner:
 
         return None
 
-    async def _process(
+    async def _process(self, unit: Unit, advance: bool = True) -> bool:
+        """Process one unit. An unexpected problem with one message is recorded and does not stop the route."""
+        try:
+            return await self._process_unit(unit, advance)
+        except (StopRoute, asyncio.CancelledError):
+            raise
+        except Exception as e:
+            ids = [m.id for m in unit.msgs]
+            log.error("[%s] Unexpected problem with messages %s: %s", self.cfg.name, ids, explain(e))
+            log.debug("details", exc_info=True)
+            self.stats["failed"] += 1
+            self.store.record_failed(self.key, ids, f"{type(e).__name__}: {e}")
+            if self.cfg.on_failure == "halt" or self.queue_mode:
+                raise StopRoute(f"Stopped at messages {ids}: {explain(e)}") from e
+            return False
+
+    async def _process_unit(
         self,
         unit: Unit,
         advance: bool = True,
@@ -615,7 +659,7 @@ class RouteRunner:
                 ok = await self._deliver(pairs, rule)
 
         if not ok and self.queue_mode:
-            raise RuntimeError(
+            raise StopRoute(
                 f"Queue stopped at messages {[m.id for m in unit.msgs]} to keep the order. "
                 "Fix the problem and run --queue again.")
 
@@ -890,7 +934,7 @@ class RouteRunner:
                 self._record(keep, sent, topic)
 
             if cfg.on_failure == "halt":
-                raise
+                raise StopRoute(f"Stopped at messages {ids}: {explain(e)}") from e
 
             return False
 
@@ -973,51 +1017,57 @@ async def run_all(
         tracker,
     )
 
-    runners = []
+    runners = RunnerList()
+    skipped = []
 
     for route in app.routes:
 
-        runner = RouteRunner(
-            route,
-            client,
-            store,
-            sender,
-            dry_run,
-        )
+        runner = RouteRunner(route, client, store, sender, dry_run)
 
         if queue:  # always download from the source, then upload
             route.send_mode = "reupload"
             runner.queue_mode = True
-        await runner.resolve()
+
+        try:
+            await runner.resolve()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # one unusable route must not stop the others
+            message = explain(e)
+            log.error("[%s] This route is skipped: %s", route.name, message)
+            skipped.append((route.name, message))
+            continue
 
         runners.append(runner)
+
+    runners.skipped = tuple(skipped)
+
+    if not runners:
+        raise UserError("No route could start:\n" + "\n".join(f"- {n}: {m}" for n, m in skipped))
 
     if tracker is not None:
         tracker.runners = runners  # the run's counters, read for the session summary
 
+    async def guarded(runner, coro):
+        try:
+            await coro
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # only this route stops; the others carry on
+            runner.error = explain(e)
+            log.error("[%s] Stopped: %s", runner.cfg.name, runner.error)
+            log.debug("details", exc_info=True)
+
     if retry_failed:
-
-        for runner in runners:
-            await runner.retry_failed()
-
+        await asyncio.gather(*[guarded(r, r.retry_failed()) for r in runners])
         return runners
 
     do_live = not queue and mode in ("live", "both")
     do_backfill = queue or mode in ("backfill", "both")
 
     if do_live:
-
         for runner in runners:
             runner.register_live()
 
-    await asyncio.gather(
-        *[
-            runner.run(
-                do_backfill,
-                do_live,
-            )
-            for runner in runners
-        ]
-    )
-
+    await asyncio.gather(*[guarded(r, r.run(do_backfill, do_live)) for r in runners])
     return runners

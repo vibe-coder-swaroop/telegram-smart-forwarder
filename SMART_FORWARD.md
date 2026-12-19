@@ -214,3 +214,44 @@ In the bot: `/spool` and `/cleanspool [days]` (it asks before deleting). Docker:
 **Secrets.** Telegram session files and `credentials.json` are set to owner-only permissions each time the app starts, and the session folder to `700`. Your API id and hash must be stored somewhere readable by the app, so protect the `data` folder, `sessions/` and `.env` like passwords and never commit them. Dependencies are pinned to the tested versions (`requirements.txt`; test tools in `requirements-dev.txt`).
 
 **Live check.** The unit tests use a fake Telegram client. `tests/integration/test_live.py` talks to real Telegram (download, checksum, refresh the reference, re-upload, confirm, clean up) and only runs with `TG_LIVE_TEST=1`; its docstring lists the variables. Stop the forwarder and bot before running it.
+
+## Public groups, channels and chat references
+
+A public group or channel has no id you can see in the Telegram app, only a public name. Everywhere a chat is asked for (`source`, `destination`, the bot's "Type @username or link" button, `/rules`, `--list-topics`, `--sync-topics`) you can write it any of these ways:
+
+| Written as | Means |
+|---|---|
+| `@publicgroup` or `publicgroup` | a public group or channel, by its name |
+| `https://t.me/publicgroup` (also `t.me/...`) | the same, from a copied link |
+| `https://t.me/publicgroup/5` | a forum topic link: when the group is a forum, only topic 5 is copied (a plain group treats the number as a message id and ignores it) |
+| `-1001234567890` | a numeric id (for chats you can see ids of with `--list-chats`) |
+| `https://t.me/c/1234567890/5` | a private-chat link (the account must be a member) |
+| `https://t.me/+AbCdEf...` | an invite link, only for a chat this account has already joined |
+| `me` | your Saved Messages |
+
+```json
+{ "name": "Public course", "source": "@publicgroup", "destination": "https://t.me/mybackupgroup" }
+```
+
+Reading a public chat works without joining. Sending needs the logged-in account to be a member of the destination, and in a channel an admin with the right to post.
+
+## Checking your setup
+
+`python run.py --check` (Docker: `docker compose run --rm forwarder check`, bot: `/check` or the Check setup button) tests the whole setup before a run and prints one line per finding:
+
+- ✅ the rules file is valid, and each chat was found (with its kind, whether it is a forum, public or private)
+- ❌ a chat cannot be found or read, this account is not a member of the destination or cannot post there, a topic id does not exist, or `mirror_topics` is set without forum groups on both sides
+- ⚠ the destination is a forum but no rule sets a topic, free disk space is low, or a worker setting is outside its range
+
+It exits with an error when something would stop a run. It needs the Telegram login, so stop the bot first if you run it on the command line.
+
+## Error messages
+
+Problems are explained in plain words with what to do next, instead of Python tracebacks. The full technical details always go to `resources/smartforward.log`.
+
+- One route that cannot start (for example a chat that cannot be found) is skipped with its reason; the other routes still run. If no route can start, every reason is listed.
+- One message that fails in an unexpected way is recorded as failed and the route carries on (retry later with `--retry-failed`). With `on_failure: "halt"`, or in queue mode, that route stops at the first failure instead, and says where.
+- A run that ended with problems is shown as a `failed` session with the reasons, and the command exits with an error code. Resume it with `--resume`.
+- In the bot, a failing job or button sends the explanation to you instead of silently doing nothing.
+- Worker settings outside their range (for example `TRANSFER_WORKERS=20`, the maximum is 8) are no longer clamped silently: a warning says what value is used. Many parallel requests cause FloodWait and session errors.
+- The database waits up to 30 seconds for another copy of the app that is writing, instead of failing at once.

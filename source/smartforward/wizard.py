@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Optional
 
 from source.smartforward import config as cfgmod
+from source.smartforward.errors import explain
 
 PAGE = 8
 CANCEL = ("✖ Cancel", "w:cancel")
@@ -14,7 +15,7 @@ MENU_ROWS = [
     [("📈 Progress", "progress"), ("🗂 Sessions", "sessions")],
     [("▶ Run saved rules", "run"), ("🔁 Retry failed", "retry")],
     [("⚙ Edit rules", "r:home"), ("🧵 Sync topics", "sync")],
-    [("🗃 Saved downloads", "spool")],
+    [("🗃 Saved downloads", "spool"), ("🩺 Check setup", "check")],
     [("⏹ Stop", "stop")],
 ]
 PREFIX = {"src": "src", "src_topic": "st", "dst": "dst", "dst_topic": "dt", "send": "sm", "run": "ra"}
@@ -46,6 +47,7 @@ class State:
     page: int = 0
     query: str = ""
     searching: bool = False
+    typing: bool = False  # waiting for a typed @username or link
     note: str = ""
     src: Optional[dict] = None
     src_topic: Optional[tuple] = None  # (id, title); None = all topics
@@ -64,13 +66,14 @@ def _icon(chat: dict) -> str:
 class Wizard:
     """Walks one admin through source, destination, send mode and run type."""
 
-    def __init__(self, list_chats: Callable[[], Awaitable[list]], list_topics: Callable[[int], Awaitable[list]]):
-        self.list_chats, self.list_topics = list_chats, list_topics
+    def __init__(self, list_chats: Callable[[], Awaitable[list]], list_topics: Callable[[int], Awaitable[list]],
+                 lookup: Optional[Callable[[str], Awaitable[dict]]] = None):
+        self.list_chats, self.list_topics, self.lookup = list_chats, list_topics, lookup
         self.states = {}
 
     def searching(self, sender: int) -> bool:
         st = self.states.get(sender)
-        return bool(st and st.searching)
+        return bool(st and (st.searching or st.typing))
 
     async def start(self, sender: int) -> Screen:
         st = State(chats=await self.list_chats())
@@ -87,8 +90,18 @@ class Wizard:
 
     async def text(self, sender: int, text: str) -> Optional[Screen]:
         st = self.states.get(sender)
-        if not st or not st.searching:
+        if not st or not (st.searching or st.typing):
             return None
+        if st.typing:  # a public @username, link or id typed instead of picked from the list
+            st.typing = False
+            try:
+                chat = await self.lookup(text.strip())
+            except Exception as e:
+                st.note = explain(e)
+                return self._render(st)
+            st.view = [chat]
+            await self._choose(st, st.step, "0")
+            return self._render(st)
         st.query, st.page, st.searching = text.strip(), 0, False
         return self._render(st)
 
@@ -108,7 +121,12 @@ class Wizard:
                 st.step = st.history.pop()
                 st.page, st.query, st.searching = 0, "", False
         elif kind == "pg" and st.step in LISTS:
-            st.page, st.searching = max(0, int(arg)), False
+            st.page, st.searching, st.typing = max(0, int(arg)), False, False
+        elif kind == "type" and self.lookup and st.step in ("src", "dst"):
+            st.typing = True
+            return Screen("Send the chat's @username, a t.me link, or its id.\n"
+                          "Public groups and channels have no id you can see: use @name or the link.",
+                          [[("⬅ Back to list", "w:pg:0"), CANCEL]]), None
         elif kind == "find":
             st.searching = True
             return Screen("Type part of the chat name.", [[("⬅ Back to list", "w:pg:0"), CANCEL]]), None
@@ -124,7 +142,7 @@ class Wizard:
 
     def _go(self, st: State, step: str):
         st.history.append(st.step)
-        st.step, st.page, st.query, st.searching = step, 0, "", False
+        st.step, st.page, st.query, st.searching, st.typing = step, 0, "", False, False
 
     def _item(self, st: State, arg: str):
         try:
@@ -232,7 +250,9 @@ class Wizard:
               ([("Next ▶", f"w:pg:{st.page + 1}")] if start + PAGE < len(items) else [])
         if nav:
             rows.append(nav)
-        tools = ([("🔎 Search", "w:find")] if search else []) + ([("✖ Clear search", "w:clr")] if st.query else [])
+        tools = ([("🔎 Search", "w:find")] if search else []) + \
+                ([("⌨ Type @username or link", "w:type")] if search and self.lookup else []) + \
+                ([("✖ Clear search", "w:clr")] if st.query else [])
         if tools:
             rows.append(tools)
         rows.append(([BACK] if st.history else []) + [CANCEL])

@@ -1,4 +1,3 @@
-import pytest
 
 from tests.fakes import FakeClient, FakeMsg
 from tests.test_engine import RULES, make, run
@@ -22,5 +21,5 @@ def test_queue_dry_run_only_scans(tmp_path):
 
 
 def test_queue_stops_at_first_failure(tmp_path):
-    with pytest.raises(RuntimeError, match="Queue stopped"):
-        run(make(RULES, max_retries=0), FakeClient(msgs(), fail_all=True), tmp_path, queue=True)
+    _, runners = run(make(RULES, max_retries=0), FakeClient(msgs(), fail_all=True), tmp_path, queue=True)
+    assert "Queue stopped" in runners[0].error  # reported as a problem of the route; running again resumes

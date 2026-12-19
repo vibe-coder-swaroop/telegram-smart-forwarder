@@ -12,11 +12,25 @@ CHUNK = 512 * 1024
 BIG = 10 * 1024 * 1024  # smaller files use Telethon's normal path
 
 
+_warned = set()
+
+
 def _env(name: str, default: int, low: int, high: int) -> int:
+    raw = os.getenv(name)
     try:
-        return max(low, min(high, int(os.getenv(name, default))))
+        value = int(raw) if raw not in (None, "") else default
     except ValueError:
+        if name not in _warned:
+            _warned.add(name)
+            log.warning("%s=%r is not a number; using %s.", name, raw, default)
         return default
+    if not low <= value <= high:
+        if name not in _warned:
+            _warned.add(name)
+            log.warning("%s=%s is outside %s-%s; using %s.", name, value, low, high, max(low, min(high, value)))
+        return max(low, min(high, value))
+    return value
+
 
 
 log = logging.getLogger("smartforward")
@@ -28,6 +42,25 @@ def degrade(reason: str = "") -> None:
     if not _degraded["on"]:
         _degraded["on"] = True
         log.warning("Connection problems (%s): using 1 transfer worker for the rest of this run.", reason[:80])
+
+
+def worker_warnings() -> list:
+    """Settings in the environment that are not used as written."""
+    out = []
+    for name, low, high in (("TRANSFER_WORKERS", 1, 8), ("DOWNLOAD_WORKERS", 1, 8), ("UPLOAD_WORKERS", 1, 8),
+                            ("QUEUE_SIZE", 0, 5)):
+        raw = os.getenv(name)
+        if raw in (None, ""):
+            continue
+        try:
+            value = int(raw)
+        except ValueError:
+            out.append(f"{name}={raw!r} is not a number; the default is used")
+            continue
+        if not low <= value <= high:
+            out.append(f"{name}={value} is outside {low}-{high}; {max(low, min(high, value))} is used "
+                       "(many parallel requests cause FloodWait and session errors)")
+    return out
 
 
 def reset_degrade() -> None:
